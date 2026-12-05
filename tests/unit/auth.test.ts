@@ -707,7 +707,10 @@ test('the login card uses the artboard tokens and opens no native dialog', () =>
   assert.match(LOGIN_HTML, /--accent:#1f5c4a/);
   assert.match(LOGIN_HTML, /--bad:#c9614f/);
   assert.match(LOGIN_HTML, /--sans:-apple-system/);
-  assert.match(LOGIN_HTML, /:focus-visible\s*\{[^}]*outline:2px solid var\(--accent\)/);
+  // The ring is a token, and the token is `--focus` rather than the accent: the
+  // accent fill (#1f5c4a) measures 2.2:1 on the dark surface, so a dark card
+  // needs its own ring colour (see the measured pairs in ui-theme.test.ts).
+  assert.match(LOGIN_HTML, /:focus-visible\s*\{[^}]*outline:2px solid var\(--focus\)/);
   assert.match(LOGIN_HTML, /prefers-reduced-motion:reduce/);
 
   // The card asks for nothing else: no external script, no stylesheet, no image.

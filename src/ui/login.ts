@@ -19,6 +19,10 @@
  *   `GET /login` (and the one `POST /api/login` it submits).
  * - **The password never leaves the field except in the request body.** It is not
  *   stored, echoed, put in the URL or written to a log.
+ * - **The card follows the theme, in the head.** The desk turns dark; the way in
+ *   did not, so an operator on a dark system met a white flash on the first page
+ *   that loads. It stores and reads the same `mdl-theme` key, and it applies the
+ *   stored choice before the stylesheet is parsed — never after the first paint.
  */
 
 /**
@@ -35,21 +39,51 @@ export const LOGIN_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
 <title>MDL Logistics — entrar</title>
+<script>
+/* The saved theme is applied before the first paint, so the way in never
+   flashes light for an operator who chose dark or whose system is dark. Same key
+   as the desk's script, so one choice covers both pages. */
+(function () {
+  'use strict';
+  try {
+    var saved = localStorage.getItem('mdl-theme');
+    if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+  } catch (ignored) {}
+})();
+</script>
 <style>
   :root {
-    --bg:#f6f5f2; --surface:#fff; --ink:#15181d; --muted:#5b6270; --line:#e4e1da;
+    color-scheme:light;
+    --bg:#f6f5f2; --surface:#fff; --ink:#15181d; --muted:#5b6270; --line:#e4e1da; --field:#fdfcfa;
     --rail:#1a1d22; --rail-ink:#e7e5e0; --rail-muted:#8f96a2; --rail-line:#2a3038;
     --accent:#1f5c4a; --accent-ink:#fff; --ok:#2f8a68; --warn:#c9963c; --bad:#c9614f;
+    --bad-text:#a23325; --focus:#1f5c4a;
     --sans:-apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
     --mono:ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  /* Dark, chosen by hand: the desk's palette, so both pages are one system. */
+  html[data-theme="dark"] {
+    color-scheme:dark;
+    --bg:#0e1116; --surface:#151a21; --ink:#dfe3e9; --muted:#8b93a1; --line:#252c36; --field:#11161c;
+    --bad-text:#f0907d; --focus:#5fbfa0;
+  }
+  /* Dark because the system says so. The same values as the block above; skipped
+     when the operator stored a choice, and never when the choice is dark. */
+  @media (prefers-color-scheme: dark) {
+    html:not([data-theme="light"]) {
+      color-scheme:dark;
+      --bg:#0e1116; --surface:#151a21; --ink:#dfe3e9; --muted:#8b93a1; --line:#252c36; --field:#11161c;
+      --bad-text:#f0907d; --focus:#5fbfa0;
+    }
   }
   * { box-sizing:border-box; }
   [hidden] { display:none !important; }
   html, body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 var(--sans);
          display:grid; place-items:center; padding:24px; }
-  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:4px; }
+  :focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:4px; }
 
   .card { width:100%; max-width:360px; background:var(--surface); border:1px solid var(--line);
           border-radius:10px; padding:26px 24px 22px; }
@@ -60,14 +94,14 @@ export const LOGIN_HTML = `<!doctype html>
   .sub { margin:0 0 20px; font-size:13px; color:var(--muted); }
 
   .field-label { display:block; font-size:12.5px; color:var(--muted); margin-bottom:5px; }
-  input { width:100%; font:14px/1.5 var(--sans); color:var(--ink); background:#fdfcfa;
+  input { width:100%; font:14px/1.5 var(--sans); color:var(--ink); background:var(--field);
           border:1px solid var(--line); border-radius:8px; padding:9px 11px; }
   button.primary { width:100%; margin-top:14px; font:600 14px/1 var(--sans); color:var(--accent-ink);
                    background:var(--accent); border:1px solid transparent; border-radius:8px;
                    padding:11px 18px; cursor:pointer; }
   button.primary:disabled { opacity:.5; cursor:not-allowed; }
 
-  .error { min-height:1.3rem; margin:12px 0 0; font-size:13px; color:var(--bad); }
+  .error { min-height:1.3rem; margin:12px 0 0; font-size:13px; color:var(--bad-text); }
   .error:empty { margin:0; min-height:0; }
   .note { margin:18px 0 0; padding-top:14px; border-top:1px solid var(--line);
           font-size:11.5px; color:var(--muted); }

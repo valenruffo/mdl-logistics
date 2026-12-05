@@ -21,6 +21,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { LOGIN_HTML } from '../../src/ui/login';
 import { CLIENT_JS, PAGE_HTML } from '../../src/ui/server';
 
 // ------------------------------------------------------------------- CSS shape
@@ -401,6 +402,78 @@ test('the theme toggle is in the rail and its choice persists through localStora
   );
   assert.match(CLIENT_JS, /'\(prefers-color-scheme: dark\)'/, 'the system preference is still read');
   assert.match(CLIENT_JS, /catch \(ignored\)/, 'a browser that refuses localStorage does not break the page');
+});
+
+// --------------------------------------- 3b. the login card follows the theme
+
+/** The login card's own sheet: same artboard, same one `<style>` block. */
+const LOGIN_CSS = styleOf(LOGIN_HTML);
+const LOGIN_DARK_MANUAL = tokensOf(oneRule(LOGIN_CSS, 'html[data-theme="dark"]').body);
+const LOGIN_DARK_MEDIA = tokensOf(oneRule(LOGIN_CSS, 'html:not([data-theme="light"])').body);
+const LOGIN_LIGHT = merged(tokensOf(oneRule(LOGIN_CSS, ':root').body));
+const LOGIN_DARK = merged(LOGIN_LIGHT, LOGIN_DARK_MANUAL);
+
+test('the login card follows the stored choice and the system, before the first paint', () => {
+  // The regression: the desk turned dark and the way in stayed a white sheet, so
+  // an operator on a dark system got a white flash on the one page that loads
+  // before anything else.
+  assert.match(LOGIN_HTML, /<meta name="color-scheme" content="light dark">/, 'the card declares both schemes');
+
+  // Read and applied in the head, before the stylesheet: no flash to repaint.
+  const head = LOGIN_HTML.slice(0, LOGIN_HTML.indexOf('<style>'));
+  assert.match(head, /localStorage\.getItem\('mdl-theme'\)/, 'the stored theme is read before the sheet');
+  assert.match(head, /document\.documentElement\.setAttribute\('data-theme'/, 'and applied to the root element');
+
+  assert.equal(declarations(oneRule(LOGIN_CSS, ':root').body).get('color-scheme'), 'light', 'light is the default');
+
+  // The hand-picked block and the system block carry one set of values, so a
+  // phone in dark and a desk pinned to dark are the same card.
+  assert.ok(LOGIN_DARK_MANUAL.size >= 6, `the dark block overrides the surfaces and the text, got ${LOGIN_DARK_MANUAL.size}`);
+  assert.deepEqual(
+    [...LOGIN_DARK_MANUAL.keys()].sort(),
+    [...LOGIN_DARK_MEDIA.keys()].sort(),
+    'the two dark blocks override the same tokens',
+  );
+  for (const [name, value] of LOGIN_DARK_MANUAL) {
+    assert.equal(LOGIN_DARK_MEDIA.get(name), value, `${name} carries the same value in both dark blocks`);
+  }
+  assert.match(oneRule(LOGIN_CSS, 'html[data-theme="dark"]').body, /color-scheme:\s*dark/, 'the choice declares color-scheme:dark');
+  assert.match(
+    oneRule(LOGIN_CSS, 'html:not([data-theme="light"])').body,
+    /color-scheme:\s*dark/,
+    'the system block declares color-scheme:dark',
+  );
+  assert.ok(
+    LOGIN_CSS.indexOf('html[data-theme="dark"]') < LOGIN_CSS.indexOf('@media (prefers-color-scheme: dark)'),
+    'the hand-picked block is declared before the media query',
+  );
+
+  // One system, not two: the card is the desk's palette, so a token that drifts
+  // on the desk cannot leave the way in wearing last month's dark.
+  for (const [name, value] of LOGIN_DARK_MANUAL) {
+    assert.equal(value, DARK.get(name), `the card's dark ${name} is the desk's own value`);
+  }
+});
+
+test('the login card stays readable in both themes', () => {
+  // A hardcoded light field or a red that only worked on white is exactly how a
+  // dark card ends up with an invisible input and an unreadable error.
+  const input = declarations(oneRule(LOGIN_CSS, 'input').body);
+  assert.equal(input.get('background'), 'var(--field)', 'the field follows the theme');
+  assert.match(oneRule(LOGIN_CSS, '.error').body, /color:var\(--bad-text\)/, 'the error line uses the theme-aware red');
+  assert.match(oneRule(LOGIN_CSS, ':focus-visible').body, /outline:2px solid var\(--focus\)/, 'the focus ring follows the theme');
+
+  for (const [theme, tokens] of [
+    ['light', LOGIN_LIGHT],
+    ['dark', LOGIN_DARK],
+  ] as const) {
+    assertPair(`${theme}: the card's heading`, colorOf(tokens, '--ink'), colorOf(tokens, '--surface'), AA_TEXT);
+    assertPair(`${theme}: the card's sub-line`, colorOf(tokens, '--muted'), colorOf(tokens, '--surface'), AA_TEXT);
+    assertPair(`${theme}: the error line`, colorOf(tokens, '--bad-text'), colorOf(tokens, '--surface'), AA_TEXT);
+    assertPair(`${theme}: the typed password`, colorOf(tokens, '--ink'), colorOf(tokens, '--field'), AA_TEXT);
+    assertPair(`${theme}: the button label`, colorOf(tokens, '--accent-ink'), colorOf(tokens, '--accent'), AA_TEXT);
+    assertPair(`${theme}: the focus ring`, colorOf(tokens, '--focus'), colorOf(tokens, '--surface'), AA_NON_TEXT);
+  }
 });
 
 // ---------------------------------------------------------- 4. no native dialog
