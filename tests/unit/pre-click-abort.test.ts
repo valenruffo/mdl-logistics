@@ -10,7 +10,10 @@
  *    file still exists (crash visibility unchanged), and the next run for the
  *    same message proceeds;
  *  - a post-click unknown outcome still blocks: reconciliation stays manual;
- *  - a created outcome still blocks as a duplicate.
+ *  - a created outcome still blocks as a duplicate inside the configured
+ *    duplicate window, while the shipped default (window disabled) lets a created
+ *    duplicate run again and write a fresh record (S2). An unreconciled run blocks
+ *    whatever the window says (S2b).
  *
  * Everything is offline and fictional (R11): temporary directories, invented
  * messages, an injected executor. No browser is opened; no panel is touched.
@@ -34,6 +37,7 @@ import { approvalPayloadFromRequest } from '../../src/executor/approval';
 import { PreClickAbortError, UnknownOutcomeError } from '../../src/executor/errors';
 import { analyzeMessage, runAttempt, type ActionDeps, type UiExecutor } from '../../src/ui/actions';
 import { formValuesFromFields } from '../../src/ui/form';
+import { saveSettings, type DuplicateWindowHours } from '../../src/ui/settings';
 import { HAPPY_MESSAGE } from './fixtures';
 
 const REQUEST = (() => {
@@ -56,12 +60,29 @@ function fixtureForm(): Record<string, string> {
   return formValuesFromFields(analyzed.fields);
 }
 
-async function deps(executor: UiExecutor): Promise<ActionDeps> {
-  return { executor, recordDir: await mkdtemp(path.join(tmpdir(), 'mdl-pre-click-')) };
+async function deps(executor: UiExecutor, windowHours?: DuplicateWindowHours): Promise<ActionDeps> {
+  const root = await mkdtemp(path.join(tmpdir(), 'mdl-pre-click-'));
+  const settingsPath = path.join(root, 'artifacts', 'settings.json');
+  // No window means no settings file at all: the shipped default is disabled.
+  if (windowHours !== undefined) await saveSettings({ version: 1, duplicateWindowHours: windowHours }, settingsPath);
+  return { executor, recordDir: path.join(root, 'run-records'), settingsPath };
 }
 
-async function cleanup(dir: string): Promise<void> {
-  await rm(dir, { recursive: true, force: true });
+/** The scratch root both injected paths live under. */
+function scratchRoot(d: ActionDeps): string {
+  return path.dirname(d.recordDir);
+}
+
+/** The duplicate window every pre-window test now configures explicitly (24 h). */
+const WINDOW_24H: DuplicateWindowHours = 24;
+
+/** A stamp a minute old: the window is compared against the real clock. */
+function justNow(): string {
+  return new Date(Date.now() - 60 * 1000).toISOString();
+}
+
+async function cleanup(d: ActionDeps): Promise<void> {
+  await rm(scratchRoot(d), { recursive: true, force: true });
 }
 
 /** The executor double: aborts before the click, exactly as the executor classifies it. */
@@ -134,10 +155,10 @@ function createdExecutor(): UiExecutor {
 
 // ------------------------------------------------------------------ fixtures
 
-async function seedCreatedRecord(dir: string, runId: string): Promise<void> {
+async function seedCreatedRecord(dir: string, runId: string, stamp = '2026-01-01T00:00:00.000Z'): Promise<void> {
   await writeAttemptRecord(dir, {
     runId,
-    recordedAt: '2026-01-01T00:00:00.000Z',
+    recordedAt: stamp,
     messageFile: '(pasted in the UI)',
     messageHash: MESSAGE_HASH,
     approvalHash: EXPECTED_HASH,
@@ -147,7 +168,7 @@ async function seedCreatedRecord(dir: string, runId: string): Promise<void> {
   });
   await writeOutcomeRecord(dir, {
     runId,
-    finishedAt: '2026-01-01T00:01:00.000Z',
+    finishedAt: stamp,
     status: 'created',
     shipmentId: '#EM1053',
     costShown: { summaryModality: null, detailShipmentData: null },
@@ -162,7 +183,7 @@ async function seedCreatedRecord(dir: string, runId: string): Promise<void> {
 // ------------------------------------------------- 1. the automatic resolution
 
 test('a pre-click abort auto-resolves as not-created and the next run for the same message proceeds', async () => {
-  const d = await deps(preClickExecutor());
+  const d = await deps(preClickExecutor(), WINDOW_24H);
 
   try {
     const stopped = await runAttempt({ message: HAPPY_MESSAGE, form: fixtureForm(), mode: 'create' }, d);
@@ -189,10 +210,11 @@ test('a pre-click abort auto-resolves as not-created and the next run for the sa
       new RegExp('aborted before the create click, at: ' + PRE_CLICK_STAGE.replaceAll('(', '\\(').replaceAll(')', '\\)')),
     );
 
-    // The gate sees the resolved record: nothing blocks a retry.
+    // The gate sees the resolved record: nothing blocks a retry, even inside a
+    // configured window.
     const records = await loadRunRecords(d.recordDir);
     assert.doesNotThrow(
-      () => assertNoBlockingPriorAttempt(records, MESSAGE_HASH),
+      () => assertNoBlockingPriorAttempt(records, MESSAGE_HASH, WINDOW_24H),
       'a not-created outcome never blocks the same message',
     );
 
@@ -203,12 +225,12 @@ test('a pre-click abort auto-resolves as not-created and the next run for the sa
     });
     assert.equal(next.status, 'created', 'si quiero crear 10 pedidos igual debo poder hacerlos');
   } finally {
-    await cleanup(d.recordDir);
+    await cleanup(d);
   }
 });
 
 test('a post-click unknown outcome still blocks until a human reconciles it', async () => {
-  const d = await deps(unknownExecutor());
+  const d = await deps(unknownExecutor(), WINDOW_24H);
 
   try {
     const stopped = await runAttempt({ message: HAPPY_MESSAGE, form: fixtureForm(), mode: 'create' }, d);
@@ -221,7 +243,7 @@ test('a post-click unknown outcome still blocks until a human reconciles it', as
 
     const records = await loadRunRecords(d.recordDir);
     assert.throws(
-      () => assertNoBlockingPriorAttempt(records, MESSAGE_HASH),
+      () => assertNoBlockingPriorAttempt(records, MESSAGE_HASH, WINDOW_24H),
       (error: unknown) => error instanceof GateRefused && /unknown outcome/.test(error.message),
       'the post-click contract is untouched: unknown stays a human decision',
     );
@@ -231,16 +253,16 @@ test('a post-click unknown outcome still blocks until a human reconciles it', as
     if (refused.status !== 'refused') return;
     assert.equal(refused.stage, 'prior-attempt');
   } finally {
-    await cleanup(d.recordDir);
+    await cleanup(d);
   }
 });
 
 test('a created outcome still blocks as a duplicate', async () => {
-  const d = await deps(createdExecutor());
+  const d = await deps(createdExecutor(), WINDOW_24H);
   const runId = '2026-01-01T00-00-00-000Z-duplicateaaaa';
 
   try {
-    await seedCreatedRecord(d.recordDir, runId);
+    await seedCreatedRecord(d.recordDir, runId, justNow());
 
     const refused = await runAttempt({ message: HAPPY_MESSAGE, form: fixtureForm(), mode: 'create' }, d);
     assert.equal(refused.status, 'refused');
@@ -249,6 +271,30 @@ test('a created outcome still blocks as a duplicate', async () => {
     assert.match(refused.reason, /already created a shipment/i);
     assert.match(refused.details.join('\n'), /#EM1053/);
   } finally {
-    await cleanup(d.recordDir);
+    await cleanup(d);
+  }
+});
+
+// ----------------------------------- 2. the window: disabled is the default (S2)
+
+test('with no settings file the window is disabled: the created repeat runs and writes a fresh record', async () => {
+  // No window: nothing is configured, which is the shipped default.
+  const d = await deps(createdExecutor());
+  const runId = '2026-01-01T00-00-00-000Z-duplicateaaaa';
+
+  try {
+    // The earlier shipment is a minute old, so an enabled window would refuse it.
+    await seedCreatedRecord(d.recordDir, runId, justNow());
+
+    const next = await runAttempt({ message: HAPPY_MESSAGE, form: fixtureForm(), mode: 'create' }, d);
+
+    assert.equal(next.status, 'created', 'a created duplicate is not refused by default (S2)');
+    if (next.status !== 'created') return;
+    assert.notEqual(path.basename(next.recordPath, '.json'), runId, 'the new run writes its own fresh record, not a reuse');
+    const outcome = JSON.parse(await readFile(next.outcomePath, { encoding: 'utf8' })) as Record<string, unknown>;
+    assert.equal(outcome['status'], 'created');
+    assert.equal((await loadRunRecords(d.recordDir)).length, 2, 'both attempts are on disk');
+  } finally {
+    await cleanup(d);
   }
 });

@@ -30,8 +30,12 @@ import type { ActionDeps, UiExecutor } from '../../src/ui/actions';
 import { formValuesFromFields } from '../../src/ui/form';
 import { browserLock } from '../../src/ui/lock';
 import { MAX_PENDING_ENTRIES, QUEUE_FULL_MESSAGE, queueDirOf, queueFor } from '../../src/ui/queue';
+import { saveSettings, type DuplicateWindowHours } from '../../src/ui/settings';
 import { HAPPY_MESSAGE } from './fixtures';
 import { TEST_AUTH, authFetch } from './auth-fixtures';
+
+/** The duplicate window these queue tests configure explicitly (24 h). */
+const WINDOW_24H: DuplicateWindowHours = 24;
 
 // ------------------------------------------------------------------ fixtures
 
@@ -51,8 +55,11 @@ function creatingExecutor(record: { calls: string[] }, gate?: { promise: Promise
       return {
         outcome: 'created',
         modality: 'domicilio',
-        startedAt: '2026-02-01T02:06:40.000Z',
-        finishedAt: '2026-02-01T02:06:45.000Z',
+        // Relative to now: the duplicate gate measures the created record's own
+        // `finishedAt`, so a fixture pinned to a calendar date falls outside
+        // every window. The duration the entry reports is the explicit one below.
+        startedAt: new Date(Date.now() - 5_000).toISOString(),
+        finishedAt: new Date().toISOString(),
         durationMs: 5_000,
         approvedPayloadHash: 'a'.repeat(64),
         formPayloadHash: 'a'.repeat(64),
@@ -105,7 +112,10 @@ async function startServer(executor: UiExecutor): Promise<Server> {
   const { startUiServer } = await import('../../src/ui/server');
   const root = await mkdtemp(path.join(tmpdir(), 'mdl-ui-queue-'));
   const recordDir = path.join(root, 'run-records');
-  const deps: ActionDeps = { executor, recordDir };
+  const settingsPath = path.join(root, 'artifacts', 'settings.json');
+  // The queue's duplicate refusal only exists inside a configured window.
+  await saveSettings({ version: 1, duplicateWindowHours: WINDOW_24H }, settingsPath);
+  const deps: ActionDeps = { executor, recordDir, settingsPath };
   const started = await startUiServer({ port: 0, deps, auth: TEST_AUTH });
   return {
     url: started.url,
@@ -451,7 +461,9 @@ test('entries survive a restart: a fresh instance reads the files and re-execute
     });
 
     const record = { calls: [] as string[] };
-    const deps: ActionDeps = { executor: creatingExecutor(record), recordDir };
+    const settingsPath = path.join(root, 'artifacts', 'settings.json');
+    await saveSettings({ version: 1, duplicateWindowHours: WINDOW_24H }, settingsPath);
+    const deps: ActionDeps = { executor: creatingExecutor(record), recordDir, settingsPath };
     // A new process, a fresh queue: recovery resets the stale `en-proceso`
     // entry (re-execution; the executor's own gates guard the click) and the
     // worker drains both entries in FIFO order.

@@ -10,7 +10,10 @@
  *    message, the values on screen and the mode, and nothing else: no approval
  *    hash to re-post, no typed token. That does **not** mean "create blindly" —
  *    the two refusals that prevent a duplicate shipment stay: an unresolved prior
- *    attempt for the same message, and a message that already created one.
+ *    attempt for the same message, and a message that already created one. The
+ *    second lives inside the duplicate window the agent's settings configure
+ *    (disabled by default, S2), which is why these tests configure a 24 h window;
+ *    the first blocks whatever the window says (S2b).
  *
  * Everything is offline and fictional (R11): temporary directories, invented
  * messages, an injected executor. No browser is opened; no panel is touched.
@@ -32,6 +35,7 @@ import { approvalPayloadFromRequest } from '../../src/executor/approval';
 import { analyzeMessage, type ActionDeps, type UiExecutor } from '../../src/ui/actions';
 import { formValuesFromFields } from '../../src/ui/form';
 import { APP_VERSION } from '../../src/ui/page';
+import { saveSettings, type DuplicateWindowHours } from '../../src/ui/settings';
 import { HAPPY_MESSAGE } from './fixtures';
 import { TEST_AUTH, sessionCookieHeader } from './auth-fixtures';
 
@@ -43,16 +47,29 @@ const REQUEST = (() => {
 
 const PAYLOAD_HASH = computeApprovalHash(REQUEST);
 
+/** The duplicate window these refusals need, configured explicitly (24 h). */
+const WINDOW_24H: DuplicateWindowHours = 24;
+
+/** A stamp a minute old: the window is compared against the real clock. */
+function justNow(): string {
+  return new Date(Date.now() - 60 * 1000).toISOString();
+}
+
 // ------------------------------------------------------------------ fixtures
 
 interface Box {
   root: string;
   recordDir: string;
+  settingsPath: string;
 }
 
 async function box(name: string): Promise<Box> {
   const root = await mkdtemp(path.join(tmpdir(), `mdl-ui-flow-${name}-`));
-  return { root, recordDir: path.join(root, 'run-records') };
+  const settingsPath = path.join(root, 'artifacts', 'settings.json');
+  // These two refusals only exist inside a configured window; the disabled
+  // default is asserted where the gate itself is tested.
+  await saveSettings({ version: 1, duplicateWindowHours: WINDOW_24H }, settingsPath);
+  return { root, recordDir: path.join(root, 'run-records'), settingsPath };
 }
 
 async function cleanup(target: Box): Promise<void> {
@@ -100,7 +117,7 @@ function fakeExecutor(): UiExecutor {
 }
 
 function deps(target: Box): ActionDeps {
-  return { executor: fakeExecutor(), recordDir: target.recordDir };
+  return { executor: fakeExecutor(), recordDir: target.recordDir, settingsPath: target.settingsPath };
 }
 
 function post(url: string, body: unknown): Promise<Response> {
@@ -213,7 +230,7 @@ test('a message that already created a shipment is still refused, with nothing c
   try {
     await writeAttemptRecord(target.recordDir, {
       runId,
-      recordedAt: '2026-01-01T00:00:00.000Z',
+      recordedAt: justNow(),
       messageFile: '(pasted in the UI)',
       messageHash: messageFingerprint(HAPPY_MESSAGE),
       approvalHash: PAYLOAD_HASH,
@@ -225,7 +242,7 @@ test('a message that already created a shipment is still refused, with nothing c
       outcomeRecordPath(target.recordDir, runId),
       `${JSON.stringify({
         runId,
-        finishedAt: '2026-01-01T00:01:00.000Z',
+        finishedAt: justNow(),
         status: 'created',
         shipmentId: '#EM1053',
         costShown: { summaryModality: null, detailShipmentData: null },
@@ -275,7 +292,7 @@ test('an unresolved prior attempt for the same message is still refused', async 
   try {
     await writeAttemptRecord(target.recordDir, {
       runId,
-      recordedAt: '2026-01-01T00:00:00.000Z',
+      recordedAt: justNow(),
       messageFile: '(pasted in the UI)',
       messageHash: messageFingerprint(HAPPY_MESSAGE),
       approvalHash: PAYLOAD_HASH,

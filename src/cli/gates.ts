@@ -15,6 +15,20 @@
  * Nothing in this module touches the file system, the browser or the network, so
  * both gates are testable offline. It deliberately has no "force" path: there is
  * no flag, environment variable or option anywhere that skips a gate.
+ *
+ * The duplicate window is not an exception to that, because it is not a bypass: it
+ * is evidence about time, and it arrives **injected** (S1, S2, S6). This module
+ * never reads a settings file, an environment variable or any other global — each
+ * caller resolves the window through its own deps/config and hands it in as a
+ * plain number. The window bounds exactly one refusal: the created duplicate. With
+ * the window disabled (`0`, the default the operator asked for) a repeat of a
+ * message that already created a shipment runs again. A run that was clicked and
+ * never resolved — `unknown`, or `attempted-unresolved` without an outcome — is not
+ * a duplicate but an open question, and time does not answer it (S2b): it keeps
+ * blocking whatever the window says, until a human reconciles it. While the window
+ * is on, a created record inside it blocks, and a created record whose stamp cannot
+ * be read is never "old enough": an unreadable record is not proof the window
+ * passed (S6).
  */
 import { createHash } from 'node:crypto';
 
@@ -327,6 +341,32 @@ export interface ExistingRun {
   outcome: { status: RunOutcomeStatus; finishedAt: string; shipmentId: string | null } | null;
 }
 
+/** The window value that disables the rule: the default (S2). */
+export const DUPLICATE_WINDOW_DISABLED = 0;
+
+/** Hours in one window unit. The window arrives in hours; the comparison is in ms. */
+const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * The instant a **created** record is measured from, in epoch milliseconds, or
+ * `null` when the creation time cannot be read (S6).
+ *
+ * Only the created outcome's `finishedAt` counts: it is the shipment's own
+ * creation time. `recordedAt` is deliberately **not** a fallback — it is written
+ * before the click, so it is always older, and standing it in for the creation
+ * stamp would make an unreadable creation look older than the window and let the
+ * duplicate through. `'(not recorded)'` and any other unusable text is not a
+ * stamp, so the caller refuses instead. Only the created refusal is bounded by
+ * time (S2b), so this is never asked about an open record.
+ */
+function attemptStampMs(record: ExistingRun): number | null {
+  const raw = record.outcome?.finishedAt;
+  if (raw === undefined) return null;
+
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 /**
  * Prior-attempt gate. Blocks a message that already has a run in an unresolved
  * state, because "run it again" is exactly how a second shipment gets created.
@@ -338,10 +378,25 @@ export interface ExistingRun {
  * the only action that can create a shipment, so the executor resolves every
  * abort that happened before it as `not-created` by itself, and a run that
  * stopped before the click never blocks a retry.
+ *
+ * `windowHours` is the duplicate window (S1, S3): the caller injects it — this
+ * function reads nothing — and it bounds one refusal only, the created duplicate.
+ * `0` or absent (the default) means a message that already created a shipment is
+ * not refused for that reason (S2). A created record inside a configured window
+ * blocks, and a created record whose stamp cannot be read blocks too (S6). An
+ * unresolved or unknown record is an open question, not a duplicate: time does not
+ * answer it, so it blocks whatever the window says (S2b).
  */
-export function assertNoBlockingPriorAttempt(records: readonly ExistingRun[], messageHash: string): void {
+export function assertNoBlockingPriorAttempt(
+  records: readonly ExistingRun[],
+  messageHash: string,
+  windowHours: number = DUPLICATE_WINDOW_DISABLED,
+): void {
   const sameMessage = records.filter((record) => record.messageHash === messageHash);
   if (sameMessage.length === 0) return;
+
+  const windowMs = windowHours > DUPLICATE_WINDOW_DISABLED ? windowHours * HOUR_MS : 0;
+  const nowMs = Date.now();
 
   for (const record of sameMessage) {
     const where = `run record ${record.runId} (recorded ${record.recordedAt})`;
@@ -365,6 +420,24 @@ export function assertNoBlockingPriorAttempt(records: readonly ExistingRun[], me
     }
 
     if (record.outcome.status === 'created') {
+      // The one refusal time bounds (S1, S2b). Disabled means the earlier shipment
+      // is simply older history: the repeat is a new purchase, not a duplicate.
+      if (windowMs === 0) continue;
+
+      const stampMs = attemptStampMs(record);
+      if (stampMs === null) {
+        throw new GateRefused('refused: a previous run for this message has no readable timestamp', [
+          `${where} carries no readable date: ${JSON.stringify(record.outcome.finishedAt)}`,
+          'an unreadable record is not proof that the duplicate window passed, so this run is not retried automatically',
+          'check the Envío Nube shipment list for this recipient by hand, then resolve the record as a human action',
+          humanResolutionHint(record.runId),
+        ]);
+      }
+
+      // Outside the window the repeat is legitimate (S1). A stamp in the future
+      // (clock skew) stays inside it: the safe direction is to refuse.
+      if (nowMs - stampMs >= windowMs) continue;
+
       throw new GateRefused(
         `refused: this message already created a shipment (${record.outcome.shipmentId ?? 'id not recorded'})`,
         [

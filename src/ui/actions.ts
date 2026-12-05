@@ -12,8 +12,12 @@
  *
  * - the prior-attempt check is `assertNoBlockingPriorAttempt` over
  *   `loadRunRecords`, so an unresolved record for the same message — and a record
- *   that already created one — blocks the creation exactly as it does from the
- *   CLI;
+ *   that already created one, inside the duplicate window the agent's settings
+ *   configure — blocks the creation exactly as it does from the CLI. The window is
+ *   read per run and is disabled by default (S2): it time-bounds the created
+ *   duplicate only, while a run left unreconciled keeps blocking whatever the
+ *   window says (S2b). It is evidence of time, not a bypass: nothing here can skip
+ *   a gate;
  * - the durable record is `writeAttemptRecord` / `writeOutcomeRecord`, written
  *   before and after the click, so an interrupted run is visible instead of
  *   silent;
@@ -53,6 +57,7 @@ import { labelUnpaidProblem, SUCURSAL_CARRIER_NAME, type CardReadback } from '..
 import { ExecutorError, PreClickAbortError, UnknownOutcomeError, detailsOf, messageOf } from '../executor/errors';
 import type { CreateRunResult, DryRunResult, RunOptions } from '../executor/run';
 import type { ConsoleOverrides } from './console';
+import { loadSettingsAt } from './settings';
 import {
   formFieldsForBothModalities,
   requestFromForm,
@@ -71,6 +76,13 @@ export interface ActionDeps {
   executor: UiExecutor;
   /** Where the durable run records live (`artifacts/run-records` in production). */
   recordDir: string;
+  /**
+   * Where the agent's settings live (`artifacts/settings.json` in production,
+   * wired in `src/ui/main.ts` the same way as `recordDir`). Absent means the
+   * in-code defaults — the disabled window — and reads no file at all, so a test
+   * that injects nothing cannot pick up settings from the working directory.
+   */
+  settingsPath?: string;
   /**
    * Overrides for the maintenance console's reads (artifacts root, session-check
    * history, the injected check runner). Every field has the repository's own
@@ -100,17 +112,27 @@ function reasonOf(error: unknown): string {
 
 /**
  * Open attempts for the same message, as a heads-up shown next to the run. The
- * refusal itself is the gate's job; this is the sentence that explains why it
- * would refuse, before the operator clicks.
+ * refusal itself is the gate's job; this is the sentence that explains what the
+ * gate just did, before the operator clicks. `windowHours` is the resolved
+ * duplicate window, so the sentence never promises a refusal the gate would not
+ * make — and never hides the one it always makes (S2, S2b).
  */
-function openPriorAttemptNote(records: readonly ExistingRun[], messageHash: string): string | null {
+function openPriorAttemptNote(
+  records: readonly ExistingRun[],
+  messageHash: string,
+  windowHours: number,
+): string | null {
   const open = records.filter(
     (record) => record.messageHash === messageHash && (record.outcome === null || record.outcome.status !== 'not-created'),
   );
   if (open.length === 0) return null;
 
   const names = open.map((record) => `${record.runId} (${record.outcome?.status ?? 'attempted-unresolved'})`).join(', ');
-  return `${open.length} earlier run(s) for this exact message are still open: ${names}. The create path refuses until a human resolves them.`;
+  const duplicateRule =
+    windowHours > 0
+      ? `A shipment created inside the ${windowHours} h duplicate window would also refuse this message.`
+      : 'The duplicate window is disabled, so a shipment that was already created does not refuse this message.';
+  return `${open.length} earlier run(s) for this exact message are still open: ${names}. A run left unreconciled stops this message until a human resolves it. ${duplicateRule}`;
 }
 
 // ------------------------------------------------------------------- analyze
@@ -380,12 +402,20 @@ export async function runAttempt(input: RunInput, deps: ActionDeps): Promise<Run
     return refusalOf('prior-attempt', error);
   }
 
+  // The window is read on every attempt and never cached, so a change on disk
+  // applies to the next run (S4). With no injected path the store returns its
+  // in-code defaults and reads nothing, so a test cannot pick up a file from the
+  // working directory; every unreadable shape also resolves to the disabled
+  // window (S2). Either way this read cannot refuse a run by itself.
+  let windowHours: number;
   try {
-    assertNoBlockingPriorAttempt(records, messageHash);
+    const settings = await loadSettingsAt(deps.settingsPath);
+    windowHours = settings.duplicateWindowHours;
+    assertNoBlockingPriorAttempt(records, messageHash, windowHours);
   } catch (error) {
     return refusalOf('prior-attempt', error);
   }
-  const note = openPriorAttemptNote(records, messageHash);
+  const note = openPriorAttemptNote(records, messageHash, windowHours);
 
   return await create(request, messageHash, payloadHash, deps, startedAtMs);
 }

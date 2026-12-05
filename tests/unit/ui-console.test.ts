@@ -35,6 +35,7 @@ import { approvalPayloadFromRequest } from '../../src/executor/approval';
 import { ExecutorError } from '../../src/executor/errors';
 import { analyzeMessage, runAttempt, type ActionDeps, type UiExecutor } from '../../src/ui/actions';
 import { formValuesFromFields } from '../../src/ui/form';
+import { saveSettings, type DuplicateWindowHours } from '../../src/ui/settings';
 import { HAPPY_MESSAGE, withLines, withoutLine } from './fixtures';
 import { TEST_AUTH, authFetch, testContext } from './auth-fixtures';
 
@@ -46,6 +47,14 @@ const REQUEST = (() => {
 
 const EXPECTED_HASH = computeApprovalHash(REQUEST);
 const TOKEN = '1901 crear';
+
+/** The duplicate window these create-path tests configure explicitly (24 h). */
+const WINDOW_24H: DuplicateWindowHours = 24;
+
+/** A stamp a minute old: the window is compared against the real clock. */
+function justNow(): string {
+  return new Date(Date.now() - 60 * 1000).toISOString();
+}
 
 // --------------------------------------------------------------- test doubles
 
@@ -125,8 +134,11 @@ function createdFixture(patch: Record<string, unknown> = {}) {
   };
   return {
     mode: 'create',
-    startedAt: '2026-01-01T00:00:00.000Z',
-    finishedAt: '2026-01-01T00:01:00.000Z',
+    // Relative to now: the duplicate window a later run compares against the
+    // created record's own `finishedAt`, so a fixture pinned to a calendar date
+    // would fall outside every window.
+    startedAt: justNow(),
+    finishedAt: new Date().toISOString(),
     approvedPayloadHash: EXPECTED_HASH,
     formPayloadHash: EXPECTED_HASH,
     mismatches: [],
@@ -162,7 +174,13 @@ function fakeExecutor(overrides: Partial<UiExecutor> = {}): FakeExecutor {
 }
 
 async function deps(executor: UiExecutor): Promise<ActionDeps> {
-  return { executor, recordDir: await mkdtemp(path.join(tmpdir(), 'mdl-ui-records-')) };
+  const root = await mkdtemp(path.join(tmpdir(), 'mdl-ui-records-'));
+  const settingsPath = path.join(root, 'artifacts', 'settings.json');
+  // These tests pin the duplicate refusal, so they configure the window that
+  // makes it reachable; an unreconciled record blocks with no window at all, and
+  // the disabled default has its own tests.
+  await saveSettings({ version: 1, duplicateWindowHours: WINDOW_24H }, settingsPath);
+  return { executor, recordDir: path.join(root, 'run-records'), settingsPath };
 }
 
 /** The form values the preview would show for the fictional fixture message. */
@@ -340,7 +358,7 @@ test('a message that already created a shipment is refused, with nothing created
 
   await writeAttemptRecord(d.recordDir, {
     runId,
-    recordedAt: '2026-01-01T00:00:00.000Z',
+    recordedAt: justNow(),
     messageFile: '(pasted in the UI)',
     messageHash: messageFingerprint(HAPPY_MESSAGE),
     approvalHash: EXPECTED_HASH,
@@ -352,7 +370,7 @@ test('a message that already created a shipment is refused, with nothing created
     outcomeRecordPath(d.recordDir, runId),
     `${JSON.stringify({
       runId,
-      finishedAt: '2026-01-01T00:01:00.000Z',
+      finishedAt: justNow(),
       status: 'created',
       shipmentId: '#EM9999',
       costShown: { summaryModality: null, detailShipmentData: null },
@@ -384,7 +402,7 @@ test('an unresolved prior attempt for the same message refuses the creation', as
 
   await writeAttemptRecord(d.recordDir, {
     runId: '2026-01-01T00-00-00-000Z-aaaaaaaaaaaa',
-    recordedAt: '2026-01-01T00:00:00.000Z',
+    recordedAt: justNow(),
     messageFile: '(pasted in the UI)',
     messageHash: messageFingerprint(HAPPY_MESSAGE),
     approvalHash: EXPECTED_HASH,
@@ -655,11 +673,7 @@ test('no route returns artifact bytes and no rendered link points at /artifacts/
   const { executor } = fakeExecutor();
   const { startUiServer, handleRequest, PAGE_HTML, CLIENT_JS } =
     await import('../../src/ui/server');
-  const runDeps: ActionDeps = {
-    executor,
-    recordDir: await mkdtemp(path.join(tmpdir(), 'mdl-ui-records-')),
-    console: { artifactsDir },
-  };
+  const runDeps: ActionDeps = { ...(await deps(executor)), console: { artifactsDir } };
   const started = await startUiServer({ port: 0, deps: runDeps, auth: TEST_AUTH });
 
   try {

@@ -6,8 +6,11 @@
  * starts, so the page, the analyze/approve steps and the whole console (runtime,
  * session, runs, artifacts, errors, health) work without the browser stack being
  * loaded. The console's readers are given plain paths here — the artifacts tree,
- * the session-check history and the run-record directory — and nothing else is
- * read: no secret, no session, no credential. The session lives in the Playwright
+ * the session-check history and the run-record directory — and the create path is
+ * given the agent's settings path (`artifacts/settings.json`, read per run for the
+ * duplicate window; a missing or unreadable file means the default, disabled).
+ * Nothing else is read: no secret, no session, no credential. The settings file
+ * holds a window, never a credential (S7). The session lives in the Playwright
  * profile or the transferred storageState file, both outside the repository, and
  * the console only `stat`s them.
  *
@@ -20,6 +23,7 @@
  */
 import { ARTIFACTS_DIR } from './console';
 import { RUN_RECORD_DIR } from '../cli/runRecord';
+import { SETTINGS_PATH } from './settings';
 import type { ActionDeps, UiExecutor } from './actions';
 import {
   AuthConfigError,
@@ -42,6 +46,7 @@ const executor: UiExecutor = {
 const deps: ActionDeps = {
   executor,
   recordDir: RUN_RECORD_DIR,
+  settingsPath: SETTINGS_PATH,
   console: {
     artifactsDir: ARTIFACTS_DIR,
     sessionCheckHistoryPath: SESSION_CHECK_HISTORY_PATH,
@@ -138,6 +143,7 @@ if (args.error !== null) {
   console.log('  uso local: entrá por el proxy TLS o por un tunel SSH (ver env.example); no hay forma de apagar Secure.');
   console.log('  un solo password se verifica a la vez; los intentos se cuentan por cliente, no por el proxy.');
   console.log(`  registros de ejecucion: ${RUN_RECORD_DIR}`);
+  console.log(`  configuracion del agente: ${SETTINGS_PATH} (ventana de duplicados; ausente = desactivada)`);
   console.log(`  cola de envios: ${QUEUE_DIR} (persistente: sobrevive reinicios, se crea de a uno)`);
   console.log(`  artefactos: ${ARTIFACTS_DIR} (se listan en la pagina; no se sirven por HTTP)`);
   console.log(`  historial del chequeo de sesion: ${SESSION_CHECK_HISTORY_PATH}`);

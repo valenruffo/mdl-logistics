@@ -39,10 +39,21 @@ async function scratchDir(): Promise<string> {
   return mkdtemp(path.join(tmpdir(), 'mdl-run-records-'));
 }
 
-async function seededRecord(dir: string, runId = 'run-1') {
+/**
+ * A stamp a few minutes old. The duplicate window is compared against the real
+ * clock, so records that must fall inside it are written relative to `now`.
+ */
+function justNow(minutesAgo = 5): string {
+  return new Date(Date.now() - minutesAgo * 60 * 1000).toISOString();
+}
+
+/** The duplicate window these tests configure explicitly (24 h). */
+const WINDOW_24H = 24;
+
+async function seededRecord(dir: string, runId = 'run-1', recordedAt = '2026-01-01T00:00:00.000Z') {
   await writeAttemptRecord(dir, {
     runId,
-    recordedAt: '2026-01-01T00:00:00.000Z',
+    recordedAt,
     messageFile: 'message.txt',
     messageHash: messageFingerprint(HAPPY_MESSAGE),
     approvalHash: computeApprovalHash(REQUEST),
@@ -78,11 +89,11 @@ test('a written attempt record carries the timestamp, both hashes, the payload a
 
 test('an attempt without an outcome blocks a second run for the same message hash', async () => {
   const dir = await scratchDir();
-  await seededRecord(dir);
+  await seededRecord(dir, 'run-1', justNow());
 
   const records = await loadRunRecords(dir);
   assert.throws(
-    () => assertNoBlockingPriorAttempt(records, messageFingerprint(HAPPY_MESSAGE)),
+    () => assertNoBlockingPriorAttempt(records, messageFingerprint(HAPPY_MESSAGE), WINDOW_24H),
     (error: unknown) => error instanceof GateRefused,
   );
 });
@@ -93,7 +104,7 @@ test('an outcome file is created next to the attempt and records the shipment id
 
   await writeOutcomeRecord(dir, {
     runId,
-    finishedAt: '2026-01-01T00:05:00.000Z',
+    finishedAt: justNow(),
     status: 'created',
     shipmentId: '#EM1053',
     costShown: { summaryModality: 'Andreani a domicilio — $ 8.500', detailShipmentData: 'Costo $ 8.500' },
@@ -110,9 +121,10 @@ test('an outcome file is created next to the attempt and records the shipment id
   assert.equal(record.outcome?.status, 'created');
   assert.equal(record.outcome?.shipmentId, '#EM1053');
 
-  // A created shipment for the same message is a duplicate, not a fresh start.
+  // A created shipment for the same message, inside the window, is a duplicate,
+  // not a fresh start.
   assert.throws(
-    () => assertNoBlockingPriorAttempt([record], messageFingerprint(HAPPY_MESSAGE)),
+    () => assertNoBlockingPriorAttempt([record], messageFingerprint(HAPPY_MESSAGE), WINDOW_24H),
     (error: unknown) => error instanceof GateRefused && /#EM1053/.test(error.message),
   );
 });
@@ -134,7 +146,7 @@ test('a human-recorded "not-created" outcome clears the message hash', async () 
   });
 
   const records = await loadRunRecords(dir);
-  assert.doesNotThrow(() => assertNoBlockingPriorAttempt(records, messageFingerprint(HAPPY_MESSAGE)));
+  assert.doesNotThrow(() => assertNoBlockingPriorAttempt(records, messageFingerprint(HAPPY_MESSAGE), WINDOW_24H));
 });
 
 test('a missing record directory means no prior attempts', async () => {

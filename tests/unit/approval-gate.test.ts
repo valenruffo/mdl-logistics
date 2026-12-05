@@ -11,7 +11,8 @@
  *   operator types an explicit token. Anything else aborts.
  *
  * There is no third path: no `--yes`, no `--force`, no environment variable,
- * no config flag.
+ * no config flag. The duplicate window below is not one either: it is injected,
+ * it is never read here, and it time-bounds the created duplicate only (S1, S2b).
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -150,10 +151,22 @@ test('a wrong postal code or a missing word in the token is refused', () => {
 
 // ------------------------------------------------------- prior attempts (S11)
 
+/**
+ * A stamp `hours` before now. The prior-attempt gate compares against the real
+ * clock, so every fixture that must fall inside or outside a window is built
+ * relative to `now` instead of pinned to a calendar date.
+ */
+function hoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+}
+
+/** The window every pre-window test now configures explicitly (24 h). */
+const WINDOW_24H = 24;
+
 function priorRun(patch: Partial<ExistingRun> = {}): ExistingRun {
   return {
     runId: '2026-01-01T00-00-00-000Z-aaaaaaaaaaaa',
-    recordedAt: '2026-01-01T00:00:00.000Z',
+    recordedAt: hoursAgo(1),
     messageHash: messageFingerprint(HAPPY_MESSAGE),
     approvalHash: APPROVAL_HASH,
     confirmationToken: '1901 crear',
@@ -165,7 +178,7 @@ function priorRun(patch: Partial<ExistingRun> = {}): ExistingRun {
 test('a prior attempt for the same message that never recorded an outcome blocks the run', () => {
   const messageHash = messageFingerprint(HAPPY_MESSAGE);
   refusal(
-    () => assertNoBlockingPriorAttempt([priorRun()], messageHash),
+    () => assertNoBlockingPriorAttempt([priorRun()], messageHash, WINDOW_24H),
     /attempted-unresolved[\s\S]*not retried automatically[\s\S]*human action/i,
   );
 });
@@ -177,10 +190,11 @@ test('an unknown prior outcome blocks the run until a human reconciles it', () =
       assertNoBlockingPriorAttempt(
         [
           priorRun({
-            outcome: { status: 'unknown', finishedAt: '2026-01-01T00:05:00.000Z', shipmentId: null },
+            outcome: { status: 'unknown', finishedAt: hoursAgo(1), shipmentId: null },
           }),
         ],
         messageHash,
+        WINDOW_24H,
       ),
     /unknown[\s\S]*reconcile/i,
   );
@@ -193,10 +207,11 @@ test('a prior run that already created a shipment is refused as a duplicate', ()
       assertNoBlockingPriorAttempt(
         [
           priorRun({
-            outcome: { status: 'created', finishedAt: '2026-01-01T00:05:00.000Z', shipmentId: '#EM1053' },
+            outcome: { status: 'created', finishedAt: hoursAgo(1), shipmentId: '#EM1053' },
           }),
         ],
         messageHash,
+        WINDOW_24H,
       ),
     /#EM1053[\s\S]*duplicate|duplicate[\s\S]*#EM1053/i,
   );
@@ -209,6 +224,7 @@ test('a run for a different message is not blocked by another message\'s record'
     assertNoBlockingPriorAttempt(
       [priorRun({ messageHash: messageFingerprint(HAPPY_MESSAGE.replace('1901', '1902')), approvalHash: otherHash })],
       messageFingerprint(HAPPY_MESSAGE),
+      WINDOW_24H,
     ),
   );
 });
@@ -218,16 +234,117 @@ test('a human-resolved "nothing was created" outcome clears the way for a new at
     assertNoBlockingPriorAttempt(
       [
         priorRun({
-          outcome: { status: 'not-created', finishedAt: '2026-01-01T00:05:00.000Z', shipmentId: null },
+          outcome: { status: 'not-created', finishedAt: hoursAgo(1), shipmentId: null },
         }),
       ],
       messageFingerprint(HAPPY_MESSAGE),
+      WINDOW_24H,
     ),
   );
 });
 
 test('no records at all means no prior attempt', () => {
-  assert.doesNotThrow(() => assertNoBlockingPriorAttempt([], messageFingerprint(HAPPY_MESSAGE)));
+  assert.doesNotThrow(() => assertNoBlockingPriorAttempt([], messageFingerprint(HAPPY_MESSAGE), WINDOW_24H));
+});
+
+// ------------------------------------------- the duplicate window (S1, S2, S6)
+
+/** A record whose run already created the shipment named in it. */
+function createdRun(finishedAt: string, patch: Partial<ExistingRun> = {}): ExistingRun {
+  return priorRun({
+    runId: '2026-01-01T00-05-00-000Z-createdaaaaa',
+    recordedAt: finishedAt,
+    outcome: { status: 'created', finishedAt, shipmentId: '#EM1094' },
+    ...patch,
+  });
+}
+
+test('with the window disabled a repeat of the same message runs again (S2)', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+  const created = createdRun(hoursAgo(1));
+
+  // Absent is the default shape: no configuration means no rule.
+  assert.doesNotThrow(() => assertNoBlockingPriorAttempt([created], messageHash));
+  // `0` is the same rule spelled out, the value the settings file holds.
+  assert.doesNotThrow(() => assertNoBlockingPriorAttempt([created], messageHash, 0));
+});
+
+test('inside a 24 h window a repeat is refused with today\'s exact text and stage (S1, S5)', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+  const error = refusal(
+    () => assertNoBlockingPriorAttempt([createdRun(hoursAgo(1))], messageHash, WINDOW_24H),
+    /already created a shipment \(#EM1094\)/,
+  );
+
+  // The page copy is keyed on this sentence and the stage names the refusal.
+  assert.equal(error.message, 'refused: this message already created a shipment (#EM1094)');
+  assert.match(error.details.join('\n'), /duplicate/);
+});
+
+test('a repeat from a day earlier is allowed under a 24 h window', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+  assert.doesNotThrow(() => assertNoBlockingPriorAttempt([createdRun(hoursAgo(25))], messageHash, WINDOW_24H));
+});
+
+test('the same day-earlier repeat is refused under a 48 h window', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+  refusal(() => assertNoBlockingPriorAttempt([createdRun(hoursAgo(25))], messageHash, 48), /#EM1094/);
+});
+
+test('a record whose timestamp cannot be read stays fail-closed under a window (S6)', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+  const unreadable = ['(not recorded)', 'yesterday-ish', '', 'not a date'];
+
+  for (const stamp of unreadable) {
+    refusal(
+      () =>
+        assertNoBlockingPriorAttempt(
+          [
+            priorRun({
+              recordedAt: '(not recorded)',
+              outcome: { status: 'created', finishedAt: stamp, shipmentId: '#EM1094' },
+            }),
+          ],
+          messageHash,
+          WINDOW_24H,
+        ),
+      /not proof|unreadable|timestamp/i,
+    );
+  }
+});
+
+test('the created outcome\'s own time is what the window measures', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+
+  // Recorded long ago, the shipment created minutes ago: still a duplicate today.
+  const slowRun = createdRun(hoursAgo(0.1), { recordedAt: hoursAgo(72) });
+  refusal(() => assertNoBlockingPriorAttempt([slowRun], messageHash, WINDOW_24H), /#EM1094/);
+});
+
+test('an unresolved record blocks whatever the window says (S2b)', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+
+  // Time does not answer an open question: no window value makes it disappear,
+  // and neither does the age of the record that carries it.
+  for (const windowHours of [0, 24, 48]) {
+    refusal(
+      () => assertNoBlockingPriorAttempt([priorRun({ recordedAt: hoursAgo(72) })], messageHash, windowHours),
+      /attempted-unresolved[\s\S]*human action/i,
+    );
+  }
+  refusal(
+    () =>
+      assertNoBlockingPriorAttempt(
+        [priorRun({ outcome: { status: 'unknown', finishedAt: hoursAgo(72), shipmentId: null } })],
+        messageHash,
+        0,
+      ),
+    /unknown outcome[\s\S]*reconcile/i,
+  );
+
+  // What the window does bound is the created duplicate: with the window
+  // disabled, a created record for the same message is skipped (S2).
+  assert.doesNotThrow(() => assertNoBlockingPriorAttempt([createdRun(hoursAgo(1))], messageHash, 0));
 });
 
 test('the message fingerprint ignores line-ending churn but not an edit', () => {
@@ -287,4 +404,24 @@ test('malformed command lines are refused with the accepted flags listed', () =>
 test('--help is accepted and does nothing else', () => {
   const args = parseCliArgs(['--help']);
   assert.equal(args.help, true);
+});
+
+test('a created record with an unreadable creation stamp blocks, however old its attempt stamp is', () => {
+  const messageHash = messageFingerprint(HAPPY_MESSAGE);
+
+  // The regression this pins: the attempt stamp — written before the click, so
+  // always older — stood in for the creation stamp. An old attempt then made an
+  // unreadable creation look older than the window, and the duplicate went
+  // through. S6 says an unreadable creation is not proof the window passed.
+  for (const windowHours of [WINDOW_24H, 48]) {
+    refusal(
+      () =>
+        assertNoBlockingPriorAttempt(
+          [createdRun('not a date', { recordedAt: hoursAgo(72) })],
+          messageHash,
+          windowHours,
+        ),
+      /not proof|unreadable|timestamp/i,
+    );
+  }
 });

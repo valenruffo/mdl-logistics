@@ -57,6 +57,7 @@ import {
   writeOutcomeRecord,
   type RunOutcomeRecord,
 } from './runRecord';
+import { SETTINGS_PATH, loadSettings } from '../ui/settings';
 
 const BANNER = 'MDL Logistics — manual shipment';
 
@@ -348,18 +349,31 @@ async function reportPreClickStop(error: PreClickAbortError, runId: string): Pro
  * What previous runs for this message hash have to say.
  *
  * With `blocking` (the create path) an open, unknown or already-created prior run
- * throws and the run stops. Without it (preview and dry run, which create
- * nothing) the same state is only reported.
+ * throws and the run stops. Without it (preview and dry run, which create nothing)
+ * the same state is only reported.
+ *
+ * The window is resolved here, from the agent's settings, and only handed to the
+ * gate as a number: it is evidence of time, not a bypass, so no flag and no
+ * environment variable can widen it (S1, S2). It bounds the created duplicate only;
+ * a run left unreconciled stops the create path whatever the window says (S2b).
+ * Reading it per invocation is what makes a change on disk apply to the next run
+ * (S4); every unreadable shape falls back to the disabled window, so this read
+ * never refuses a run by itself.
  */
 async function priorAttemptNote(messageHash: string, blocking: boolean): Promise<string> {
   const records = await loadRunRecords(RUN_RECORD_DIR);
-  if (blocking) assertNoBlockingPriorAttempt(records, messageHash);
+  const { duplicateWindowHours } = await loadSettings(SETTINGS_PATH);
+  if (blocking) assertNoBlockingPriorAttempt(records, messageHash, duplicateWindowHours);
 
   const sameMessage = records.filter((record) => record.messageHash === messageHash);
   const open = sameMessage.filter((record) => record.outcome === null || record.outcome.status !== 'not-created');
   if (open.length > 0) {
     const names = open.map((record) => `${record.runId} (${record.outcome?.status ?? 'attempted-unresolved'})`).join(', ');
-    return `WARNING: ${open.length} earlier run(s) for this exact message are still open: ${names}. The create path refuses until a human resolves them.`;
+    const duplicateRule =
+      duplicateWindowHours > 0
+        ? `A shipment created inside the ${duplicateWindowHours} h duplicate window would also refuse it.`
+        : 'The duplicate window is disabled, so a shipment that was already created does not refuse it.';
+    return `WARNING: ${open.length} earlier run(s) for this exact message are still open: ${names}. A run left unreconciled stops the create path until a human resolves it. ${duplicateRule}`;
   }
   const resolved = sameMessage.filter((record) => record.outcome?.status === 'not-created');
   if (resolved.length === 0) return '';
