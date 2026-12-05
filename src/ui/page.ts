@@ -42,7 +42,7 @@ import { CARRIER_NAME } from '../core/carrier';
  * here and adds a line to `CHANGELOG` below, so the operator can tell from the
  * sidebar whether the deployed page is the version of the change.
  */
-export const APP_VERSION = '0.4.0';
+export const APP_VERSION = '0.5.0';
 
 /**
  * What each shipped version carried, newest first, maintained by hand. The
@@ -51,6 +51,7 @@ export const APP_VERSION = '0.4.0';
  * Keep it to the last few versions.
  */
 export const CHANGELOG: ReadonlyArray<{ readonly version: string; readonly note: string }> = [
+  { version: '0.5.0', note: 'la cotización que leyó el panel se muestra con el desenlace, tal cual la dijo' },
   { version: '0.4.0', note: 'cola de envíos persistente: encolá varios y se crean solos, uno por uno' },
   { version: '0.3.0', note: 'duración de cada corrida, Analizar habilitado durante la corrida, panel de Corridas a la derecha' },
   { version: '0.2.0', note: 'sucursal punta a punta, cola de envíos, progreso por pasos, match por calle+número' },

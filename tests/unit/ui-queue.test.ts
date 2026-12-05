@@ -40,7 +40,7 @@ function renameMessage(message: string, name: string): string {
   return message.replace('juan perez', name);
 }
 
-function creatingExecutor(record: { calls: string[] }, gate?: { promise: Promise<void>; resolve: () => void }): UiExecutor {
+function creatingExecutor(record: { calls: string[] }, gate?: { promise: Promise<void>; resolve: () => void }, quote?: string): UiExecutor {
   return {
     runDryRun: async () => {
       throw new Error('the dry run is not a page path');
@@ -57,7 +57,13 @@ function creatingExecutor(record: { calls: string[] }, gate?: { promise: Promise
         approvedPayloadHash: 'a'.repeat(64),
         formPayloadHash: 'a'.repeat(64),
         mismatches: [],
-        journey: { summary: { cards: [] } },
+        // The summary screen's own card, as the executor read it before the
+        // click: the modality card is where the panel prints the price.
+        journey: {
+          summary: {
+            cards: quote === undefined ? [] : [{ title: 'Modalidad de envío', present: true, text: quote }],
+          },
+        },
         detailScreenshot: null,
         reportPath: 'artifacts/executor-fixture/create-run.json',
         shipment: {
@@ -288,6 +294,29 @@ test('each drained entry records its outcome with its duration', async () => {
   }
 });
 
+// ---------------------------- 3b. the quote the panel gave before the click
+
+/** The panel's own summary line: a price the app must repeat, never parse. */
+const PANEL_QUOTE = 'Envío Nube · Costo $8.450 · Llega en 2 a 4 días hábiles';
+
+test('a created entry carries the quote the panel gave before the click, verbatim', async () => {
+  const record = { calls: [] as string[] };
+  const server = await startServer(creatingExecutor(record, undefined, PANEL_QUOTE));
+
+  try {
+    await postRun(server, HAPPY_MESSAGE);
+    const entries = (await waitDrained(server)).entries;
+    assert.equal(entries[0]?.state, 'creada');
+    assert.equal(
+      entries[0]?.quote,
+      PANEL_QUOTE,
+      'the projection repeats the panel line whole: no amount is parsed out of it',
+    );
+  } finally {
+    await server.close();
+  }
+});
+
 // ------------------------------------------- 4. duplicate hash at execution
 
 test('a duplicate-hash entry is rechazada at execution, with its reason on the panel', async () => {
@@ -482,6 +511,9 @@ test('/api/queue reports closed facts and never the payload text', async () => {
           'id',
           'modality',
           'outcomePath',
+          // The panel's own quote line: a closed fact read before the click, not
+          // payload text, and the one free string the surface gained on purpose.
+          'quote',
           'reason',
           'recordPath',
           'reportPath',

@@ -696,3 +696,84 @@ test('when the poll reports the outcome the card shows the true duration and the
   assert.equal(page.node('create').disabled, false, 'create is ready for the prepared message');
   assert.match(page.text('analyze-status'), /ya está listo para encolar/);
 });
+
+// -------------------------- 6b. the quote the panel gave before the click
+
+/** The panel's own summary line: the app repeats it, it never parses it. */
+const PANEL_QUOTE = 'Envío Nube · Costo $8.450 · Llega en 2 a 4 días hábiles';
+
+test('a created run shows the panel quote, whole, on the row and in the card', async () => {
+  const page = await boot();
+
+  page.node('message').value = SECOND_MESSAGE;
+  page.fire('analyze', 'click');
+  await delayFlush();
+
+  page.setQueue(queueOf(entryOf({ state: 'en-proceso', startedAt: new Date(Date.now() - 200).toISOString() })));
+  page.runGate.settle(CREATED_BODY, CONSOLE_WITH_ROW);
+  await delayFlush();
+
+  page.setQueue(
+    queueOf(
+      entryOf({
+        state: 'creada',
+        startedAt: '2026-02-01T02:06:40.000Z',
+        finishedAt: '2026-02-01T02:07:00.000Z',
+        shipmentId: '#EM1055',
+        durationMs: 19_400,
+        quote: PANEL_QUOTE,
+      }),
+    ),
+  );
+  page.tick(3_000);
+  await delayFlush();
+  await delayFlush();
+
+  // The card names where the line comes from and repeats it end to end: no
+  // amount is extracted, so nothing can be rounded or mistaken for a total.
+  const card = page.text('result');
+  assert.ok(
+    card.includes('Cotización del panel: ' + PANEL_QUOTE),
+    `the card repeats the panel line whole, got: ${card}`,
+  );
+  const workers = page.children('workers-list').map((node) => String(node.textContent));
+  assert.ok(
+    workers.some((line) => line.includes('cotización: ' + PANEL_QUOTE)),
+    `the finished row carries the quote too, got: ${workers.join(' | ')}`,
+  );
+});
+
+test('a run that did not create shows no price it never read', async () => {
+  const page = await boot();
+
+  page.node('message').value = SECOND_MESSAGE;
+  page.fire('analyze', 'click');
+  await delayFlush();
+
+  page.setQueue(queueOf(entryOf({ state: 'en-proceso', startedAt: new Date(Date.now() - 200).toISOString() })));
+  page.runGate.settle(CREATED_BODY, CONSOLE_WITH_ROW);
+  await delayFlush();
+
+  page.setQueue(
+    queueOf(
+      entryOf({
+        state: 'sin-crear',
+        finishedAt: '2026-02-01T02:07:00.000Z',
+        durationMs: 4_000,
+        stage: 'summary',
+        reason: 'the panel did not keep the values that were written',
+      }),
+    ),
+  );
+  page.tick(3_000);
+  await delayFlush();
+  await delayFlush();
+
+  assert.equal(
+    page.text('result').includes('Cotización del panel'),
+    false,
+    'an aborted run invents no price: the summary was never read',
+  );
+  const workers = page.children('workers-list').map((node) => String(node.textContent));
+  assert.equal(workers.some((line) => line.includes('cotización:')), false);
+});

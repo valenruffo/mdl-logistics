@@ -114,6 +114,14 @@ export interface QueueOutcome {
   reportPath: string | null;
   /** For a `not-created` outcome: the pre-click stage the run reached. */
   stage: string | null;
+  /**
+   * The quote the panel itself printed before the click, exactly as it printed
+   * it — these are pesos, so the app repeats the line and never parses an amount
+   * out of it. `null` when nothing was read: an aborted run that never reached
+   * the summary has no price to show, and inventing one would be worse than
+   * silence.
+   */
+  quote: string | null;
 }
 
 /** One queue entry as it is persisted: the whole truth, on disk only. */
@@ -167,6 +175,8 @@ export interface QueueEntryProjection {
   outcomePath: string | null;
   reportPath: string | null;
   stage: string | null;
+  /** The panel's own quote line for a created run; `null` when it never read one. */
+  quote: string | null;
 }
 
 export interface QueueSnapshot {
@@ -263,10 +273,22 @@ function outcomeOf(response: RunResponse): { state: QueueState; outcome: QueueOu
     outcomePath: paths.outcomePath ?? null,
     reportPath: paths.reportPath ?? null,
     stage: null,
+    quote: null,
   };
 
   if (response.status === 'created') {
-    return { state: 'creada', outcome: { ...shape, shipmentId: response.shipmentId, durationMs: response.durationMs } };
+    return {
+      state: 'creada',
+      outcome: {
+        ...shape,
+        shipmentId: response.shipmentId,
+        durationMs: response.durationMs,
+        // The summary screen's modality card is where the panel prints the
+        // price; sucursal has no summary screen, so its detail card is the
+        // first place a price exists. Either way the text is the panel's own.
+        quote: response.cost.summary ?? response.cost.detail,
+      },
+    };
   }
   if (response.status === 'not-created') {
     return {
@@ -303,6 +325,7 @@ function projectionOf(entry: QueueEntryFile): QueueEntryProjection {
     outcomePath: entry.outcome?.outcomePath ?? null,
     reportPath: entry.outcome?.reportPath ?? null,
     stage: entry.outcome?.stage ?? null,
+    quote: entry.outcome?.quote ?? null,
   };
 }
 

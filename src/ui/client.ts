@@ -841,6 +841,11 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
     } else {
       item.textContent = line;
     }
+    // The panel's own quote, repeated as it printed it. Nothing is parsed out of
+    // it: a rounded or re-derived amount would be a number the panel never said.
+    if (typeof entry.quote === 'string' && entry.quote !== '') {
+      item.appendChild(make('span', 'meta', 'cotización: ' + entry.quote));
+    }
     return item;
   }
 
@@ -951,6 +956,11 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
       card.appendChild(make('p', 'ok',
         'El agente dejó la etiqueta como está: no accionó nada sobre ella. Revisala en el panel cuando quieras imprimirla.'));
       if (duration !== null) card.appendChild(make('p', 'result-duration', duration));
+      // The price the panel showed on its summary screen, before the click. It
+      // is quoted, never summarized: the operator reads the panel's own line.
+      if (typeof entry.quote === 'string' && entry.quote !== '') {
+        card.appendChild(make('p', 'result-quote', 'Cotización del panel: ' + entry.quote));
+      }
       card.appendChild(errorDetails(technicalLines(entryPaths(entry))));
       box.appendChild(card);
       setStatus('run-status', 'Listo: la etiqueta sigue impaga.', 'ok');
