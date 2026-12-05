@@ -43,6 +43,15 @@
  *   which posts the logout and returns to the login card, and the theme toggle,
  *   which is the one control that writes anything locally (the theme key, never a
  *   datum).
+ * - **The rail's one active control starts a browser, and that browser is not
+ *   the operator's.** `Actualizar token` (S8-S10) starts the server's session
+ *   renewal and the panel becomes a viewer for it: the screen route in an
+ *   `<img>` refreshed on one interval, clicks forwarded as coordinates of the
+ *   image's own size, the 2FA code forwarded as text and cleared before the
+ *   request leaves. Every state word comes from the state route — nothing is
+ *   inferred here — and `listo` re-reads `/api/console`, so the expiry on screen
+ *   is the one the saved file carries. The five route paths are interpolated
+ *   from `session-login.ts`: this script cannot name a sixth one.
  * - **An expired session is not an error dialog.** A `401` from any call sends the
  *   browser to `/login`: the operator sees the card, not a JSON reason in the rail.
  * - **Progress is an honest estimate.** The run POST answers only at the end, so
@@ -58,6 +67,13 @@
  *   path does, and the recipe itself stays in docs/ops.
  */
 import { JOURNEY_STEPS } from './progress';
+import {
+  SESSION_LOGIN_CANCEL_PATH,
+  SESSION_LOGIN_INPUT_PATH,
+  SESSION_LOGIN_SCREEN_PATH,
+  SESSION_LOGIN_START_PATH,
+  SESSION_LOGIN_STATE_PATH,
+} from './session-login';
 
 export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, setTimer, clearTimer) {
   'use strict';
@@ -1116,6 +1132,267 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
     });
   }
 
+  // ------------------------------------ the session renewal (S8, S9, S10)
+  //
+  // The operator asked for exactly this: "poneme un boton en configuracion que
+  // sea Actualizar token … me abra el navegador todo perfecto para iniciar
+  // sesion, poner mi codigo, y ahi que tome esa sesion y guarde todo y me cierre
+  // el navegador solo automatico cuando este todo listo, no pienso tirar un solo
+  // comando". So the page drives the dialog the server owns and never guesses:
+  //
+  // - Every word of the state comes from GET /api/session-login/state; this
+  //   script translates its eight names into Spanish and nothing else.
+  // - The screen is the screen route in an <img>, refreshed on one interval. A
+  //   fresh URL per frame keeps the browser asking; the only thing in it is a
+  //   counter.
+  // - A click becomes coordinates of the *image's own* size, never the CSS box:
+  //   the operator sees a scaled-down browser, and the mouse must land on the
+  //   pixel they see.
+  // - The code field posts its text and clears itself, before the request
+  //   leaves. Nothing typed is written back into the page, a title, a URL or a
+  //   sentence (S11).
+  // - listo re-reads /api/console, so the rail shows the renewed expiry the
+  //   file now carries; the failure words say what happened and offer the button
+  //   again.
+
+  // The five route paths are the ones the server declares (session-login.ts),
+  // interpolated here: the page cannot name a sixth route by construction.
+  var RENEW_START_URL = ${JSON.stringify(SESSION_LOGIN_START_PATH)};
+  var RENEW_STATE_URL = ${JSON.stringify(SESSION_LOGIN_STATE_PATH)};
+  var RENEW_SCREEN_URL = ${JSON.stringify(SESSION_LOGIN_SCREEN_PATH)};
+  var RENEW_INPUT_URL = ${JSON.stringify(SESSION_LOGIN_INPUT_PATH)};
+  var RENEW_CANCEL_URL = ${JSON.stringify(SESSION_LOGIN_CANCEL_PATH)};
+
+  // How often the panel asks where the dialog is and, while it waits, for a new
+  // frame. Short enough to feel live, long enough that one screenshot per tick is
+  // all the one Chromium is asked for.
+  var RENEW_TICK_MS = 900;
+
+  // The eight states of the dialog, as the operator reads them.
+  var RENEW_WORDS = {
+    'abriendo': 'abriendo',
+    'esperando-login': 'esperando el login',
+    'esperando-codigo': 'esperando el código',
+    'guardando': 'guardando',
+    'listo': 'listo',
+    'falló': 'falló',
+    'cancelado': 'cancelado',
+    'vencido': 'vencido'
+  };
+
+  // The four that end the dialog: from there nothing happens by itself.
+  var RENEW_ENDED = ['listo', 'falló', 'cancelado', 'vencido'];
+
+  // The two where a browser is open and waiting for the operator: the only ones
+  // where a new frame is worth asking for.
+  var RENEW_WAITING = ['esperando-login', 'esperando-codigo'];
+
+  var renew = { state: null, timer: null, busy: false, frame: 0 };
+
+  function renewEnded(word) { return RENEW_ENDED.indexOf(word) !== -1; }
+
+  function renewWaiting(word) { return RENEW_WAITING.indexOf(word) !== -1; }
+
+  function renewWord(word) {
+    return RENEW_WORDS[word] || String(word);
+  }
+
+  /**
+   * The one sentence the viewer says for a fact. Running states describe what
+   * the operator can do right now; the three failure words repeat the server's
+   * own reason — which quotes no typing — and offer the button again (S10).
+   */
+  function renewMessage(fact) {
+    if (fact.state === 'listo') {
+      return { text: 'Listo: la sesión quedó guardada y verificada, y el rail ya muestra el nuevo vencimiento.', level: 'ok' };
+    }
+    if (fact.state === 'falló') {
+      return {
+        text: textOr(fact.reason, 'la actualización falló: el navegador se cerró y el archivo de sesión quedó como estaba.') +
+          ' Podés tocar «Actualizar token» para intentar de nuevo.',
+        level: 'bad'
+      };
+    }
+    if (fact.state === 'cancelado' || fact.state === 'vencido') {
+      return {
+        text: textOr(fact.reason, 'la actualización se cerró sin guardar nada: el archivo de sesión quedó como estaba.') +
+          ' Podés volver a empezar con «Actualizar token».',
+        level: 'warn'
+      };
+    }
+    if (fact.state === 'guardando') {
+      return { text: 'Guardando la sesión y verificándola: el navegador ya se cerró y esto se cierra solo.', level: null };
+    }
+    if (fact.state === 'esperando-codigo') {
+      return { text: 'La tienda pide el código: escribilo acá abajo y mandalo con enter.', level: null };
+    }
+    if (fact.state === 'esperando-login') {
+      return { text: 'Poné tu contraseña en esa pantalla: cada clic de acá llega al navegador del servidor.', level: null };
+    }
+    return { text: 'Abriendo el navegador de la tienda…', level: null };
+  }
+
+  /** Draws one state of the dialog: word, controls, sentence and button. */
+  function renderRenewFact(fact) {
+    renew.state = fact.state;
+    var ended = renewEnded(fact.state);
+
+    var button = byId('session-renew-button');
+    if (button) {
+      button.disabled = fact.active === true;
+      button.className = fact.active === true ? 'working' : '';
+    }
+
+    setText('session-renew-state', renewWord(fact.state));
+    // Nothing left to drive once the dialog ended — there is no browser to
+    // screenshot and nothing to send.
+    show('session-renew-live', !ended);
+
+    var message = renewMessage(fact);
+    setStatus('session-renew-message', message.text, message.level);
+
+    if (fact.state === 'listo') {
+      setStatus('session-renew-status', 'listo: la sesión quedó guardada y verificada.', 'ok');
+      // The rail's session and expiry come from /api/console; reading it again is
+      // what makes the renewed expiry the fact on screen.
+      loadConsole(null);
+    }
+
+    if (ended) {
+      stopRenewPolling();
+      byId('session-renew-code').value = '';
+    }
+  }
+
+  function ensureRenewPolling() {
+    if (renew.timer !== null || typeof setTimer !== 'function') return;
+    renew.timer = setTimer(renewTick, RENEW_TICK_MS);
+  }
+
+  function stopRenewPolling() {
+    if (renew.timer === null) return;
+    if (typeof clearTimer === 'function') clearTimer(renew.timer);
+    renew.timer = null;
+  }
+
+  /** One frame: ask where the dialog is, then — while it waits — for a new screen. */
+  function renewTick() {
+    if (renew.busy || renew.state === null || renewEnded(renew.state)) return;
+    fetch(RENEW_STATE_URL, { method: 'GET' }).then(function (response) {
+      if (response.status === 401) {
+        document.location.assign('/login');
+        throw new Error('el estado de la renovación respondió 401');
+      }
+      if (!response.ok) throw new Error('el estado de la renovación respondió ' + response.status);
+      return response.json();
+    }).then(function (fact) {
+      renderRenewFact(fact);
+      if (renewWaiting(fact.state)) refreshRenewScreen();
+    }).catch(function () {
+      // The panel keeps the last frame it had: the next tick retries, and the
+      // dialog's own timeout still ends it.
+    });
+  }
+
+  /**
+   * One new screenshot. The counter in the URL is the only thing in it: the
+   * route answers no-store, and a changed URL is what makes the browser ask
+   * again instead of showing the frame it already has.
+   */
+  function refreshRenewScreen() {
+    var image = byId('session-renew-screen');
+    if (!image) return;
+    renew.frame += 1;
+    image.src = RENEW_SCREEN_URL + '?frame=' + renew.frame;
+  }
+
+  /** Starts a renewal: the server opens its browser, the panel becomes a viewer. */
+  function startRenewal() {
+    var button = byId('session-renew-button');
+    if (button) {
+      button.disabled = true;
+      button.className = 'working';
+    }
+    setStatus('session-renew-status', 'Abriendo el navegador de la tienda…', null);
+
+    post(RENEW_START_URL, {}).then(function (fact) {
+      byId('session-renew-code').value = '';
+      renderRenewFact(fact);
+      show('session-renew', true);
+      ensureRenewPolling();
+    }).catch(function (error) {
+      // Nothing opened — usually because another browser holds the one Chromium.
+      // The block says why, and the viewer stays closed: there is nothing in it.
+      if (button) {
+        button.disabled = false;
+        button.className = '';
+      }
+      setStatus('session-renew-status', describeError(error), 'bad');
+      show('session-renew', false);
+      stopRenewPolling();
+    });
+  }
+
+  /** Forwards one input and draws whatever state the server answers. */
+  function sendRenewInput(body) {
+    if (renew.busy) return;
+    renew.busy = true;
+    post(RENEW_INPUT_URL, body).then(function (fact) {
+      renderRenewFact(fact);
+    }).catch(function (error) {
+      setStatus('session-renew-message', describeError(error), 'bad');
+    }).then(function () {
+      renew.busy = false;
+    });
+  }
+
+  /**
+   * A click on the screenshot, forwarded as coordinates of the image's own size.
+   * Both numbers come from the element — the CSS box it is drawn in and the
+   * image's natural size — so nothing here assumes a viewport, and a scaled-down
+   * panel still clicks the pixel the operator aimed at.
+   */
+  function renewScreenClick(event) {
+    var image = byId('session-renew-screen');
+    if (!image || !event || typeof image.getBoundingClientRect !== 'function') return;
+
+    var box = image.getBoundingClientRect();
+    if (!box || !(box.width > 0) || !(box.height > 0)) return;
+
+    var naturalWidth = image.naturalWidth > 0 ? image.naturalWidth : box.width;
+    var naturalHeight = image.naturalHeight > 0 ? image.naturalHeight : box.height;
+    var x = Math.round((event.clientX - box.left) * (naturalWidth / box.width));
+    var y = Math.round((event.clientY - box.top) * (naturalHeight / box.height));
+    sendRenewInput({ x: Math.max(0, x), y: Math.max(0, y) });
+  }
+
+  /**
+   * The code the operator typed, forwarded as text and cleared **before** the
+   * request leaves: it is handed to the store's own form and then lives nowhere
+   * in this page (S11).
+   */
+  function sendRenewCode() {
+    var field = byId('session-renew-code');
+    if (!field || field.value === '') return;
+    var code = field.value;
+    field.value = '';
+    sendRenewInput({ text: code });
+  }
+
+  function renewCodeKey(event) {
+    if (!event || event.key !== 'Enter') return;
+    sendRenewCode();
+  }
+
+  /** cancelar: the server closes the browser and leaves the session file as it was. */
+  function cancelRenewal() {
+    post(RENEW_CANCEL_URL, {}).then(function (fact) {
+      renderRenewFact(fact);
+    }).catch(function (error) {
+      setStatus('session-renew-message', describeError(error), 'bad');
+    });
+  }
+
   function renderRailFailure(reason) {
     railState('rail-session-state', 'rail-session-text', 'bad', 'No se pudo leer', reason);
     renderExpiry(null);
@@ -1251,6 +1528,16 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
   byId('session-check-run').addEventListener('click', runSessionCheck);
   var duplicateWindow = byId('duplicate-window');
   if (duplicateWindow) duplicateWindow.addEventListener('change', saveDuplicateWindow);
+  var renewButton = byId('session-renew-button');
+  if (renewButton) renewButton.addEventListener('click', startRenewal);
+  var renewScreen = byId('session-renew-screen');
+  if (renewScreen) renewScreen.addEventListener('click', renewScreenClick);
+  var renewCode = byId('session-renew-code');
+  if (renewCode) renewCode.addEventListener('keydown', renewCodeKey);
+  var renewCodeSend = byId('session-renew-code-send');
+  if (renewCodeSend) renewCodeSend.addEventListener('click', sendRenewCode);
+  var renewCancel = byId('session-renew-cancel');
+  if (renewCancel) renewCancel.addEventListener('click', cancelRenewal);
   byId('logout').addEventListener('click', logout);
 
   updateMessageBadge();

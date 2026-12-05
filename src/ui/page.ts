@@ -43,7 +43,7 @@ import { CARRIER_NAME } from '../core/carrier';
  * here and adds a line to `CHANGELOG` below, so the operator can tell from the
  * sidebar whether the deployed page is the version of the change.
  */
-export const APP_VERSION = '0.7.0';
+export const APP_VERSION = '0.8.0';
 
 /**
  * What each shipped version carried, newest first, maintained by hand. The
@@ -52,6 +52,7 @@ export const APP_VERSION = '0.7.0';
  * Keep it to the last few versions.
  */
 export const CHANGELOG: ReadonlyArray<{ readonly version: string; readonly note: string }> = [
+  { version: '0.8.0', note: 'botón «Actualizar token» en Configuración: renovás la sesión de la tienda desde la página, sin comandos, y el navegador se cierra solo cuando quedó guardada y verificada' },
   { version: '0.7.0', note: 'configuración del agente en el rail: la ventana de duplicados se elige y se guarda desde la página, y vale desde la próxima corrida, sin reiniciar nada' },
   { version: '0.6.0', note: 'una repetición del mismo mensaje ya no se frena para siempre: ventana de duplicados configurable, apagada por defecto' },
   { version: '0.5.0', note: 'la cotización que leyó el panel se muestra con el desenlace, tal cual la dijo' },
@@ -183,6 +184,12 @@ export const PAGE_HTML = `<!doctype html>
   .rail button:disabled { color:var(--rail-muted); border-color:var(--rail-line); cursor:not-allowed; }
   .rail button:disabled:hover { background:transparent; border-color:var(--rail-line); }
   .rail :focus-visible { outline-color:var(--rail-focus); }
+  /* The renewal button spins until the saved session passes its check (S10):
+     one ring drawn from a border, never a second element or a line of script. */
+  .rail button.working::after { content:""; display:inline-block; width:9px; height:9px; margin-left:7px;
+                                border:1.5px solid currentColor; border-right-color:transparent;
+                                border-radius:50%; vertical-align:-1px; animation:rail-spin .8s linear infinite; }
+  @keyframes rail-spin { to { transform:rotate(360deg); } }
 
   /* work */
   .work { padding:36px 40px 64px; }
@@ -247,6 +254,10 @@ export const PAGE_HTML = `<!doctype html>
   .rail .bad { color:var(--rail-bad); } .rail .ok { color:var(--rail-ok); } .rail .warn { color:var(--rail-warn); }
   .mono { font-family:var(--mono); font-size:12px; word-break:break-all; }
   .field-note { font-size:11.5px; color:var(--warn-text); margin:4px 0 0; }
+  /* The renewal viewer: the server's browser screen, a picture the operator
+     clicks. A pointer, no text selection, and it never grows past the column. */
+  .screen { display:block; width:100%; height:auto; margin:0 0 14px; border:1px solid var(--line);
+            border-radius:8px; background:var(--field); cursor:pointer; user-select:none; }
   .field-wrap { display:block; }
   .inline-status { min-height:1.2rem; font-size:13px; color:var(--muted); margin:12px 0 0; }
   .inline-result { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); font-size:13.5px;
@@ -347,6 +358,9 @@ export const PAGE_HTML = `<!doctype html>
       </label>
       <p class="rail-line" id="duplicate-window-note">Una corrida que se clickeó y nunca se concilió siempre frena el mensaje, diga lo que diga esta opción.</p>
       <p class="inline-status" id="duplicate-window-status" role="status" aria-live="polite"></p>
+      <button type="button" id="session-renew-button">Actualizar token</button>
+      <p class="rail-line" id="session-renew-note">Abre el navegador de la tienda acá al lado, para que pongas tu contraseña y tu código: se cierra solo cuando la sesión quedó guardada y verificada, y no hace falta ningún comando.</p>
+      <p class="inline-status" id="session-renew-status" role="status" aria-live="polite"></p>
     </section>
 
     <section aria-labelledby="rail-errors-heading">
@@ -376,6 +390,23 @@ export const PAGE_HTML = `<!doctype html>
       <div class="col">
         <h1>Enviar un pedido</h1>
         <p class="sub">Pegá el mensaje, revisá los datos, creá el envío. La etiqueta queda impaga.</p>
+
+        <section aria-labelledby="sec-session-renew" id="session-renew" hidden>
+          <div class="sec-head"><h2 class="sec" id="sec-session-renew">Actualizar token</h2><span class="badge" id="session-renew-state"></span></div>
+          <div id="session-renew-live">
+            <p class="hint">Esa es la pantalla del navegador del servidor, donde la tienda te pide la contraseña. Cada clic en la imagen llega ahí; el código va en el campo de abajo y se manda con enter.</p>
+            <img id="session-renew-screen" class="screen" alt="Pantalla del navegador de sesión de la tienda" width="640" height="400">
+            <label class="field-wrap" for="session-renew-code">
+              <span class="field-label">Código de verificación</span>
+              <input id="session-renew-code" type="text" autocomplete="one-time-code" spellcheck="false" inputmode="numeric">
+            </label>
+            <div class="actions">
+              <button class="primary" type="button" id="session-renew-code-send">Enviar código</button>
+              <button class="ghost" type="button" id="session-renew-cancel">cancelar</button>
+            </div>
+          </div>
+          <p class="inline-status" id="session-renew-message" role="status" aria-live="polite"></p>
+        </section>
 
         <section aria-labelledby="sec-mensaje">
           <div class="sec-head"><h2 class="sec" id="sec-mensaje">Mensaje</h2><span class="badge" id="message-badge">sin datos</span></div>
