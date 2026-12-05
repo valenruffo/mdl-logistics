@@ -1,5 +1,6 @@
 /**
- * The maintenance console's readers: runtime, session, runs, artifacts and errors.
+ * The maintenance console's readers: runtime, session, runs, artifacts, errors
+ * and the agent's settings (the duplicate window in force).
  *
  * Three rules shape this module:
  *
@@ -53,6 +54,7 @@ import {
   type SessionCheckFact,
   type SessionCheckRunner,
 } from './sessionCheck';
+import { loadSettingsAt, type DuplicateWindowHours } from './settings';
 
 /** The artifacts tree, relative to the working directory. */
 export const ARTIFACTS_DIR = 'artifacts';
@@ -96,6 +98,13 @@ export interface ConsoleDeps {
   sessionCheckHistoryPath: string;
   sessionCheckRunner: SessionCheckRunner;
   processInfo: ProcessInfo;
+  /**
+   * Where the agent's settings live, injected the same way `recordDir` is. Absent
+   * means the in-code defaults — the disabled window — and reads no file at all,
+   * so a caller that only wants the other sections picks nothing up from the
+   * working directory.
+   */
+  settingsPath?: string;
 }
 
 export interface ConsoleOverrides {
@@ -103,6 +112,7 @@ export interface ConsoleOverrides {
   sessionCheckHistoryPath?: string;
   sessionCheckRunner?: SessionCheckRunner;
   processInfo?: ProcessInfo;
+  settingsPath?: string;
 }
 
 /** Fills every console dependency with the repository's own default. */
@@ -113,6 +123,7 @@ export function resolveConsoleDeps(input: ConsoleOverrides & { recordDir: string
     sessionCheckHistoryPath: input.sessionCheckHistoryPath ?? SESSION_CHECK_HISTORY_PATH,
     sessionCheckRunner: input.sessionCheckRunner ?? runSessionCheckScript,
     processInfo: input.processInfo ?? readProcessInfo(),
+    ...(input.settingsPath === undefined ? {} : { settingsPath: input.settingsPath }),
   };
 }
 
@@ -1199,8 +1210,27 @@ export interface ConsoleSnapshot {
   runs: RunsSection;
   artifacts: ArtifactsSection;
   errors: ErrorsSection;
+  /** The agent's own settings, so the rail shows the window in force (S3, S4). */
+  settings: SettingsSection;
   /** Every section's warnings, stamped with where they came from. */
   warnings: Warning[];
+}
+
+/**
+ * The duplicate window the next run will use.
+ *
+ * Read on every snapshot and never cached, so a save from the panel is visible
+ * on the next read (S4), and resolved through the same tolerant store the create
+ * path opens (S2): an unreadable file is the disabled default, never an error in
+ * the console. This is a window in hours — no credential of any kind.
+ */
+export interface SettingsSection {
+  duplicateWindowHours: DuplicateWindowHours;
+}
+
+async function readSettingsSection(deps: ConsoleDeps): Promise<SettingsSection> {
+  const settings = await loadSettingsAt(deps.settingsPath);
+  return { duplicateWindowHours: settings.duplicateWindowHours };
 }
 
 /** Reads everything the console shows. Never throws: failures become warnings. */
@@ -1211,6 +1241,7 @@ export async function readConsole(deps: ConsoleDeps): Promise<ConsoleSnapshot> {
   const runs = await readRuns(deps);
   const artifacts = await readArtifacts(deps, runs.rows);
   const errors = await readErrors(deps);
+  const settings = await readSettingsSection(deps);
 
   const warnings: Warning[] = [
     ...runtime.warnings,
@@ -1228,6 +1259,7 @@ export async function readConsole(deps: ConsoleDeps): Promise<ConsoleSnapshot> {
     runs,
     artifacts,
     errors,
+    settings,
     warnings,
   };
 }

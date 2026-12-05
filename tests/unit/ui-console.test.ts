@@ -634,6 +634,7 @@ test('the routes are the page, its script, the shipment actions and the console 
       'POST /api/logout',
       'POST /api/run',
       'POST /api/session-check',
+      'POST /api/settings',
     ],
   );
 

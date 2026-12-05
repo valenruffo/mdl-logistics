@@ -90,6 +90,7 @@ import { LOGIN_HTML } from './login';
 import { LOCK_BUSY_MESSAGE, withBrowserLock } from './lock';
 import { queueFor } from './queue';
 import { PAGE_HTML } from './page';
+import { SETTINGS_VERSION, isDuplicateWindowHours, saveSettings } from './settings';
 
 export { CLIENT_JS, LOCK_BUSY_MESSAGE, LOGIN_HTML, PAGE_HTML };
 
@@ -173,6 +174,22 @@ export const PUBLIC_ROUTE_KEYS: readonly string[] = [
 
 /** The one sentence an `/api/*` request gets without a session. */
 export const UNAUTHORIZED_MESSAGE = 'Esta ruta requiere una sesión válida: entrá por /login.';
+
+/**
+ * The refusal `POST /api/settings` answers when the posted window is not one of
+ * the three the operator may choose (S3). It names them, because the sentence is
+ * the whole error report the panel shows inline.
+ */
+export const SETTINGS_INVALID_MESSAGE =
+  'Esa ventana no existe: elegí desactivado, 24 horas o 48 horas. No se guardó nada.';
+
+/**
+ * The answer when this process was started without a settings path. Only a test
+ * server is in that position: a save must never fall back to a path relative to
+ * whatever the working directory happens to be.
+ */
+export const SETTINGS_UNAVAILABLE_MESSAGE =
+  'Este servidor no tiene una configuración conectada: no se guardó nada.';
 
 /** The stable JSON shape of an unauthenticated API answer. */
 export interface UnauthorizedBody {
@@ -373,13 +390,18 @@ async function login(body: string, context: RouteContext): Promise<UiResponse> {
 }
 
 /**
- * The whole surface of the page. Ten routes: the login card, the document, its
- * script, the login and logout actions, the shipment enqueue action, the queue
- * read, the console snapshot and the one explicit session check. Nothing else
- * exists to navigate to, and nothing below exists to fetch.
+ * The whole surface of the page. Eleven routes: the login card, the document,
+ * its script, the login and logout actions, the shipment enqueue action, the
+ * queue read, the console snapshot, the agent's settings save and the one
+ * explicit session check. Nothing else exists to navigate to, and nothing below
+ * exists to fetch.
  */
 export function createRoutes(deps: ActionDeps): Route[] {
-  const consoleDeps: ConsoleDeps = resolveConsoleDeps({ recordDir: deps.recordDir, ...(deps.console ?? {}) });
+  const consoleDeps: ConsoleDeps = resolveConsoleDeps({
+    recordDir: deps.recordDir,
+    ...(deps.settingsPath === undefined ? {} : { settingsPath: deps.settingsPath }),
+    ...(deps.console ?? {}),
+  });
 
   return [
     {
@@ -469,9 +491,42 @@ export function createRoutes(deps: ActionDeps): Route[] {
       method: 'GET',
       path: '/api/console',
       purpose:
-        'estado de solo lectura para el rail: sesion, runs, errores y el vencimiento de la cookie del panel',
+        'estado de solo lectura para el rail: sesion, runs, errores, la ventana de duplicados y el vencimiento de la cookie del panel',
       public: false,
       handle: async () => json(200, await readConsole(consoleDeps)),
+    },
+    {
+      method: 'POST',
+      path: '/api/settings',
+      purpose:
+        'guarda la ventana de duplicados del agente: cada corrida la relee, asi que vale desde la proxima',
+      public: false,
+      handle: async (body) => {
+        const parsed = parseBody(body);
+        if (!parsed.ok) return json(400, { status: 'bad-request', reason: parsed.reason });
+
+        // The same predicate the store validates with: a value outside the three
+        // windows the operator may choose never reaches the disk (S3).
+        const hours = parsed.value['duplicateWindowHours'];
+        if (!isDuplicateWindowHours(hours)) {
+          return json(400, { status: 'invalid-settings', reason: SETTINGS_INVALID_MESSAGE });
+        }
+
+        // The page writes through the store the create path reads on every
+        // attempt, so the change needs no rebuild and no restart (S4). No path,
+        // no write: this process was started without a settings file.
+        const settingsPath = deps.settingsPath;
+        if (settingsPath === undefined) {
+          return json(503, { status: 'unavailable', reason: SETTINGS_UNAVAILABLE_MESSAGE });
+        }
+
+        try {
+          const saved = await saveSettings({ version: SETTINGS_VERSION, duplicateWindowHours: hours }, settingsPath);
+          return json(200, { status: 'saved', settings: { duplicateWindowHours: saved.duplicateWindowHours } });
+        } catch (error) {
+          return json(500, { status: 'error', reason: `La configuración no se guardó: ${messageOf(error)}` });
+        }
+      },
     },
     {
       method: 'POST',

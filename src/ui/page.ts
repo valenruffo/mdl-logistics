@@ -7,11 +7,12 @@
  *
  * - **The rail** is fed only by `GET /api/console`: the session as the last
  *   recorded check saw it (plus the panel cookie's expiry), the newest run
- *   records, the newest failing report and the count of open attempts. Every one
- *   of those is closed-vocabulary data — a level, a timestamp, a count, an
- *   identifier, a number of days. No report text, no check output, no recipient
- *   data, no cookie value. The rail's dots always carry a word next to them, so no
- *   state is conveyed by colour alone.
+ *   records, the newest failing report, the count of open attempts and the
+ *   duplicate window in force (the agent's settings). Every one of those is
+ *   closed-vocabulary data — a level, a timestamp, a count, an identifier, a
+ *   number of days, a number of hours. No report text, no check output, no
+ *   recipient data, no cookie value. The rail's dots always carry a word next to
+ *   them, so no state is conveyed by colour alone.
  * - **The work column** is paste → `Analizar` → edit → `Crear envío`. Create is
  *   the only run path (`Probar en seco` was removed; the executor's dry run
  *   stays a dev-tool/harness capability). There is no approval hash and no
@@ -42,7 +43,7 @@ import { CARRIER_NAME } from '../core/carrier';
  * here and adds a line to `CHANGELOG` below, so the operator can tell from the
  * sidebar whether the deployed page is the version of the change.
  */
-export const APP_VERSION = '0.6.0';
+export const APP_VERSION = '0.7.0';
 
 /**
  * What each shipped version carried, newest first, maintained by hand. The
@@ -51,6 +52,7 @@ export const APP_VERSION = '0.6.0';
  * Keep it to the last few versions.
  */
 export const CHANGELOG: ReadonlyArray<{ readonly version: string; readonly note: string }> = [
+  { version: '0.7.0', note: 'configuración del agente en el rail: la ventana de duplicados se elige y se guarda desde la página, y vale desde la próxima corrida, sin reiniciar nada' },
   { version: '0.6.0', note: 'una repetición del mismo mensaje ya no se frena para siempre: ventana de duplicados configurable, apagada por defecto' },
   { version: '0.5.0', note: 'la cotización que leyó el panel se muestra con el desenlace, tal cual la dijo' },
   { version: '0.4.0', note: 'cola de envíos persistente: encolá varios y se crean solos, uno por uno' },
@@ -136,6 +138,14 @@ export const PAGE_HTML = `<!doctype html>
   .rail .meta { color:var(--rail-muted); font-size:11.5px; display:block; margin-top:1px; }
   .rail .rail-line { color:var(--rail-muted); font-size:11.5px; margin:8px 0 0; }
   .rail .inline-status { color:var(--rail-muted); font-size:11.5px; }
+  /* The agent's Configuración block: one select holding the duplicate window,
+     in the rail's own palette — the work column's light field is unreadable on
+     the dark surface. The note and the save status are the same quiet lines as
+     the rest of the rail. */
+  .rail .field-label { color:var(--rail-muted); font-size:11.5px; }
+  .rail select { background:var(--rail-hover); color:var(--rail-ink); border-color:var(--rail-edge);
+                 font-size:12.5px; padding:6px 8px; }
+  .rail select:hover { border-color:var(--rail-ink); }
   .rail footer { margin-top:auto; font-size:11px; color:var(--rail-muted); display:flex; justify-content:space-between; gap:8px; }
   /* The version popover: the operator taps the version in the footer and reads
      what each recent version shipped. CSS only — a hidden checkbox toggled by
@@ -323,6 +333,20 @@ export const PAGE_HTML = `<!doctype html>
       <p class="rail-line" id="rail-expiry"></p>
       <button type="button" id="session-check-run">Verificar ahora</button>
       <p class="inline-status" id="session-check-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="rail-settings-heading">
+      <h2 id="rail-settings-heading">Configuración</h2>
+      <label class="field-wrap" for="duplicate-window">
+        <span class="field-label">Ventana de duplicados</span>
+        <select id="duplicate-window">
+          <option value="0">desactivado</option>
+          <option value="24">24 horas</option>
+          <option value="48">48 horas</option>
+        </select>
+      </label>
+      <p class="rail-line" id="duplicate-window-note">Una corrida que se clickeó y nunca se concilió siempre frena el mensaje, diga lo que diga esta opción.</p>
+      <p class="inline-status" id="duplicate-window-status" role="status" aria-live="polite"></p>
     </section>
 
     <section aria-labelledby="rail-errors-heading">

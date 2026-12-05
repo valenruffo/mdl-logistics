@@ -143,7 +143,7 @@ if (args.error !== null) {
   console.log('  uso local: entrá por el proxy TLS o por un tunel SSH (ver env.example); no hay forma de apagar Secure.');
   console.log('  un solo password se verifica a la vez; los intentos se cuentan por cliente, no por el proxy.');
   console.log(`  registros de ejecucion: ${RUN_RECORD_DIR}`);
-  console.log(`  configuracion del agente: ${SETTINGS_PATH} (ventana de duplicados; ausente = desactivada)`);
+  console.log(`  configuracion del agente: ${SETTINGS_PATH} (ventana de duplicados; ausente = desactivada; se cambia desde la pagina)`);
   console.log(`  cola de envios: ${QUEUE_DIR} (persistente: sobrevive reinicios, se crea de a uno)`);
   console.log(`  artefactos: ${ARTIFACTS_DIR} (se listan en la pagina; no se sirven por HTTP)`);
   console.log(`  historial del chequeo de sesion: ${SESSION_CHECK_HISTORY_PATH}`);

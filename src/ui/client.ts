@@ -38,9 +38,11 @@
  *   is written with `textContent`/`createElement`: pasted data, panel text, file
  *   names and record fields are never interpreted as HTML.
  * - **The rail is read-only** except for its own `Verificar ahora` button, which
- *   is the one control that opens a browser, `Cerrar sesión`, which posts the
- *   logout and returns to the login card, and the theme toggle, which is the one
- *   control that writes anything locally (the theme key, never a datum).
+ *   is the one control that opens a browser, its `Configuración` select, which
+ *   saves the duplicate window through `POST /api/settings`, `Cerrar sesión`,
+ *   which posts the logout and returns to the login card, and the theme toggle,
+ *   which is the one control that writes anything locally (the theme key, never a
+ *   datum).
  * - **An expired session is not an error dialog.** A `401` from any call sends the
  *   browser to `/login`: the operator sees the card, not a JSON reason in the rail.
  * - **Progress is an honest estimate.** The run POST answers only at the end, so
@@ -87,7 +89,10 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
     queueFetchBusy: false,
     // The last console snapshot, so the panel can keep showing the legacy rows
     // before anything was ever stacked.
-    lastConsole: null
+    lastConsole: null,
+    // The duplicate window in force, as the last console read reported it. The
+    // select shows this and goes back to it when a save is refused.
+    duplicateWindowHours: null
   };
 
   function byId(id) { return document.getElementById(id); }
@@ -1062,8 +1067,53 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
 
   function renderRail(data) {
     renderSessionRail(data);
+    renderDuplicateWindow(data.settings);
     renderErrorsRail(data);
     renderOpenAttempts(data);
+  }
+
+  // ------------------------------------------------------- the settings block
+  //
+  // The Configuración block: one select, the duplicate window, saved on change.
+  // The value comes back from the console snapshot, so a reload shows what the
+  // next run will read; nothing here guesses a default. A save the server refuses
+  // leaves the control on the value still in force and shows the reason in red.
+
+  var DUPLICATE_WINDOW_CHOICES = ['0', '24', '48'];
+
+  function renderDuplicateWindow(settings) {
+    var select = byId('duplicate-window');
+    if (!select || !settings) return;
+    var hours = String(settings.duplicateWindowHours);
+    // An unreadable or absent value is not a reason to invent one: the control
+    // stays where it is rather than showing a window that is not in force.
+    if (DUPLICATE_WINDOW_CHOICES.indexOf(hours) === -1) return;
+    state.duplicateWindowHours = hours;
+    select.value = hours;
+  }
+
+  function saveDuplicateWindow() {
+    var select = byId('duplicate-window');
+    if (!select) return;
+    var previous = state.duplicateWindowHours;
+    var chosen = String(select.value);
+
+    select.disabled = true;
+    setStatus('duplicate-window-status', 'Guardando…', null);
+
+    post('/api/settings', { duplicateWindowHours: Number(chosen) }).then(function (data) {
+      var saved = data && data.settings ? String(data.settings.duplicateWindowHours) : chosen;
+      state.duplicateWindowHours = saved;
+      select.value = saved;
+      setStatus('duplicate-window-status', 'guardado', 'ok');
+    }).catch(function (error) {
+      // The stored file is what the next run reads, so the control goes back to
+      // it: a refused save must not look like a window that is now in force.
+      if (previous !== null) select.value = previous;
+      setStatus('duplicate-window-status', error && error.message ? error.message : String(error), 'bad');
+    }).then(function () {
+      select.disabled = false;
+    });
   }
 
   function renderRailFailure(reason) {
@@ -1199,6 +1249,8 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
   byId('message').addEventListener('input', updateMessageBadge);
   byId('create').addEventListener('click', run);
   byId('session-check-run').addEventListener('click', runSessionCheck);
+  var duplicateWindow = byId('duplicate-window');
+  if (duplicateWindow) duplicateWindow.addEventListener('change', saveDuplicateWindow);
   byId('logout').addEventListener('click', logout);
 
   updateMessageBadge();
