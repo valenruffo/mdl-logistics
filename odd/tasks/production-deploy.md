@@ -1,6 +1,6 @@
 # Production deployment — MDL Logistics on the Oracle VPS
 
-Status: in progress. Slice 1 (container + server runtime) delegated; slice 2 blocked on SSH access.
+Status: deployed and live. The only step ever blocked here — SSH from the operator's machine — is blocked again today, so the container was last verified from inside on 2026-11-27 and from outside on 2026-12-05.
 
 ## Specs
 
@@ -15,13 +15,13 @@ S6. **Deploy on the Oracle VPS** (164.152.194.196, Ampere A1 ARM64, Ubuntu 24.04
 
 | ID | Task | Specs | Route | State |
 | --- | --- | --- | --- | --- |
-| T1 | ARM64 container, headless/storageState runtime, session export/check scripts | S6 | worker | in progress |
-| T2 | VPS recon: nginx sites, free ports, docker, certbot, disk | S6 | inline (blocked on SSH alias) | blocked |
-| T3 | DNS A record `agents` → 164.152.194.196 | S5 | operator | pending |
-| T4 | Nginx vhost + Let's Encrypt for the subdomain, proxy to 127.0.0.1 | S5, S6 | inline | pending |
-| T5 | Deploy the container, verify health and session | S6 | inline | pending |
-| T6 | Maintenance interface: agent state, run history, logs, session status, config, errors | S3, S4 | worker | pending |
-| T7 | End-to-end verification on the server with a dry run | S6 | inline | pending |
+| T1 | ARM64 container, headless/storageState runtime, session export/check scripts | S6 | worker | done |
+| T2 | VPS recon: nginx sites, free ports, docker, certbot, disk | S6 | inline | done |
+| T3 | DNS A record `agents` → 164.152.194.196 | S5 | operator | done |
+| T4 | Nginx vhost + Let's Encrypt for the subdomain, proxy to 127.0.0.1 | S5, S6 | inline | done |
+| T5 | Deploy the container, verify health and session | S6 | inline | done |
+| T6 | Maintenance interface: agent state, run history, logs, session status, config, errors | S3, S4 | worker | done |
+| T7 | End-to-end verification on the server with a dry run | S6 | inline | done |
 
 ## Constraints discovered on the VPS
 
