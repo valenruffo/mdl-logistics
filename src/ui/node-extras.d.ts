@@ -50,6 +50,9 @@ declare module 'node:fs' {
 
   /** Used to derive whether the artifacts directory is writable. */
   export function accessSync(path: string, mode?: number): void;
+
+  /** True when the path exists: a renewal seeds its browser only when there is a file to seed. */
+  export function existsSync(path: string): boolean;
 }
 
 /**
@@ -60,6 +63,40 @@ declare module 'node:fs' {
  */
 declare module 'node:fs/promises' {
   export function rename(from: string, to: string): Promise<void>;
+
+  /**
+   * The same `writeFile`, with the creation mode the session save needs.
+   *
+   * Declaration merging makes this an overload, tried only when the first
+   * signature rejects the options object: `{ encoding, mode }` is not assignable
+   * to `{ encoding?: string }` for an object literal, so a call that names a mode
+   * lands here and a call that does not keeps the original signature.
+   *
+   * Why it earns its place: `session-login.ts` writes the renewed store session
+   * to a temp file in its own directory, then chmods it to `600` and renames it
+   * over the configured path. Creating it at `600` means the credential material
+   * is never briefly world-readable between the write and the chmod.
+   */
+  export function writeFile(
+    path: string,
+    data: string,
+    options?: { encoding?: string; mode?: number },
+  ): Promise<void>;
+
+  /**
+   * Sets the mode of a file already written. Used once, on the session temp file,
+   * so the exact mode does not depend on the process umask.
+   */
+  export function chmod(path: string, mode: number): Promise<void>;
+
+  /**
+   * Removes one file. Used by the session renewal for two things it would rather
+   * not do any other way: dropping the backup of the previous session once the new
+   * one passed its check, and removing the file the renewal wrote before renaming
+   * that backup back. It never deletes a directory here, and the only paths it is
+   * given are the configured session file and the backup the same code created.
+   */
+  export function unlink(path: string): Promise<void>;
 }
 
 declare module 'node:child_process' {

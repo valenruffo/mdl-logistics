@@ -23,10 +23,16 @@
  * changed. Exported so the page and the tests can quote it exactly.
  */
 export const LOCK_BUSY_MESSAGE =
-  'ya hay una corrida en curso en este proceso (chequeo de sesión o recorrido del panel): el contenedor está dimensionado para un solo Chromium. Esperá a que termine — su estado se lee en GET /api/console — y volvé a intentar; no se cambió nada.';
+  'ya hay una corrida en curso en este proceso (chequeo de sesión, actualización de la sesión o recorrido del panel): el contenedor está dimensionado para un solo Chromium. Esperá a que termine — su estado se lee en GET /api/console — y volvé a intentar; no se cambió nada.';
 
-/** What holds the lock, as the two routes name themselves. */
-export type BrowserHolder = 'run' | 'session-check';
+/**
+ * What holds the lock, as the three browser-driving modules name themselves: a
+ * shipment run, the explicit session check, and the session renewal dialog
+ * (`session-login.ts`). A closed union on purpose — the `409` body answers with
+ * this value, so a holder that is not in this list would make the refusal lie
+ * about what is running.
+ */
+export type BrowserHolder = 'run' | 'session-check' | 'session-login';
 
 export interface LockLease {
   ok: true;

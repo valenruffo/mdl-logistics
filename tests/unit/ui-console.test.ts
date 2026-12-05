@@ -627,6 +627,8 @@ test('the routes are the page, its script, the shipment actions and the console 
       'GET /',
       'GET /api/console',
       'GET /api/queue',
+      'GET /api/session-login/screen',
+      'GET /api/session-login/state',
       'GET /app.js',
       'GET /login',
       'POST /api/analyze',
@@ -634,6 +636,9 @@ test('the routes are the page, its script, the shipment actions and the console 
       'POST /api/logout',
       'POST /api/run',
       'POST /api/session-check',
+      'POST /api/session-login/cancel',
+      'POST /api/session-login/input',
+      'POST /api/session-login/start',
       'POST /api/settings',
     ],
   );
@@ -655,7 +660,9 @@ test('the routes are the page, its script, the shipment actions and the console 
     assert.doesNotMatch(route.path, /artifact/i);
   }
 
-  // Exactly one route can leave the process: the explicit session check.
+  // Exactly one route runs an outbound probe: the explicit session check. The
+  // renewal's own routes only drive and screenshot the browser the login dialog
+  // already holds, so they reach no network of their own.
   assert.deepEqual(
     routes.filter((route) => route.path === '/api/session-check').map((route) => route.method),
     ['POST'],

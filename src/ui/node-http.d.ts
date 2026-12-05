@@ -36,8 +36,11 @@ declare module 'node:http' {
   export interface ServerResponse {
     statusCode: number;
     setHeader(name: string, value: string): void;
-    /** Always text: no route answers with file bytes. */
-    end(body?: string): void;
+    /**
+     * Text, or the bytes a route produced **in memory**: the login screen answers
+     * one screenshot per request. No route returns bytes read from disk.
+     */
+    end(body?: string | Uint8Array): void;
   }
 
   export interface AddressInfo {

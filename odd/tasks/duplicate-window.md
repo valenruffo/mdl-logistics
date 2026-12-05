@@ -68,6 +68,30 @@ screenshot of a filled password field is written to the artifacts.
 S12. That browser can only reach the store login: it creates nothing and buys
 nothing, and it is closed on success, on failure and on timeout.
 
+## T4 design (decided, not delegated)
+
+The browser must live on the server: the session file is what the app uses, and the
+operator's own browser is on another machine. So the flow is a server-side
+Playwright browser driven from the page.
+
+- One login session per process, held by one module (`src/ui/session-login.ts`).
+  States: `abriendo`, `esperando-login`, `esperando-codigo`, `guardando`, `listo`,
+  `falló`, `cancelado`, `vencido`. Every transition is observable through the state
+  read; nothing is inferred by the page.
+- Authenticated routes, cookie-protected like `/api/queue`: start, state, screen
+  (PNG), input, cancel. The input route accepts a click coordinate, a key, or text.
+  It never echoes text back, never logs it and never writes it to an artifact.
+- It takes the same `browserLock` a create run takes, so a login dialog and a
+  shipment run can never share a Chromium.
+- Completion is detected by the existing session probe (`readSessionState` in
+  `src/ui/sessionCheck.ts`), not by a timer or a URL guess. On success: save the
+  context's `storageState` to the configured path atomically at mode 600, close the
+  browser, then run the session check. `listo` only after that check passes (S10).
+- It is closed on success, on failure, on cancel and on timeout (S12). A closed or
+  cancelled dialog leaves the previous session file untouched.
+- The screen stream is a screenshot per request, at most one in flight; it is not
+  stored anywhere.
+
 ## Tasks
 
 | ID | Task | Specs | Route | State |
@@ -75,7 +99,8 @@ nothing, and it is closed on success, on failure and on timeout.
 | T1 | Settings store: a validated JSON under `artifacts/`, defaults in code, unreadable values fall back to defaults | S2, S3, S4 | worker | done — `74c6f9d` |
 | T2 | Gate window: inject the window into `assertNoBlockingPriorAttempt` from its two callers; unparseable stamps stay fail-closed | S1, S2, S5, S6 | worker | done — `74c6f9d` |
 | T3 | Configuración panel in the rail: the window selector, saved on change, the rail reads it back | S3, S4 | worker | pending |
-| T4 | Configuración: "Actualizar token" opens the server's browser, streams its screen, saves the session and closes it by itself | S7-S12 | worker | pending |
+| T4a | Server side of the renewal: the login session module, its five authenticated routes, the lock, the detection, the atomic save and the check | S8, S9, S11, S12 | worker | pending |
+| T4b | Page side of the renewal: the "Actualizar token" button, the streamed screen, the input forwarding and the states until `listo` | S8, S10 | worker | pending |
 | T5 | Fallback for a session produced outside the app: an authenticated upload of a `storage-state.json`, written atomically at mode 600 | S7, S10 | pending |
 
 ## Log

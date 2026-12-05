@@ -27,10 +27,17 @@
  *
  * The routes are data (`createRoutes`) so the surface can be asserted instead of
  * trusted: the only mutating shipment route is `/api/run`, which itself refuses
- * a duplicate or unresolved attempt in `actions.ts`, and the only route that
- * leaves the process is `/api/session-check`, which opens a browser because the
- * operator asked for it. Everything else is a read of `/api/console`, which
- * returns a JSON snapshot and never file bytes.
+ * a duplicate or unresolved attempt in `actions.ts`, and the only routes that
+ * leave the process are `/api/session-check` and the five session-renewal routes,
+ * which open a browser because the operator asked for it. Everything else is a
+ * read of `/api/console`, which returns a JSON snapshot and never file bytes.
+ *
+ * **The renewal dialog is the one browser driven request by request**
+ * (`session-login.ts`, S8-S12). Its five routes are protected like every other
+ * route; its state answers a closed fact (never what was typed, never the URL);
+ * its screen route answers the one screenshot taken in memory, so nothing is read
+ * from disk to serve it. It takes `browserLock` as `session-login` and holds it for
+ * the whole dialog, so a renewal and a shipment can never share a Chromium.
  *
  * **There is no approval route.** Creating a shipment costs nothing, so the page
  * has no hash to approve and no token to confirm (R10 as amended). The CLI keeps
@@ -41,17 +48,20 @@
  * Those files are Playwright traces and screenshots: recipient personal data and
  * panel-session material. The route was removed instead of authenticated, because
  * the operator has SSH and retrieves the files from the mounted volume; a web
- * server that can create shipments must not also hand out PII. Nothing in this
- * file reads a file's bytes to answer a request, and no route is a prefix.
+ * server that can create shipments must not also hand out PII. **No route returns
+ * bytes read from disk**: the one route that answers bytes is the renewal screen,
+ * and those bytes are a screenshot taken in memory for that request. Nothing in
+ * this file reads a file's bytes to answer a request, and no route is a prefix.
  *
- * **One browser at a time, everywhere.** The queue's worker loop and
- * `/api/session-check` each drive a Chromium, and the documented container has
- * memory for one, so every browser-driving step takes `browserLock` (`lock.ts`):
- * a session check that finds the queue running gets a `409` with
- * `LOCK_BUSY_MESSAGE`, and the queue's worker waits instead of opening a second
- * browser while a check runs. `/api/run` itself never takes the lock (v0.4.0):
- * stacking an approved submission into the queue opens nothing, so the operator
- * can keep loading shipments while one runs.
+ * **One browser at a time, everywhere.** The queue's worker loop,
+ * `/api/session-check` and the renewal dialog each drive a Chromium, and the
+ * documented container has memory for one, so every browser-driving step takes
+ * `browserLock` (`lock.ts`) under its own holder name: a session check that finds
+ * the queue running gets a `409` with `LOCK_BUSY_MESSAGE`, the queue's worker
+ * waits instead of opening a second browser, and a renewal start while either is
+ * running is refused the same way, naming `run` or `session-check`. `/api/run`
+ * itself never takes the lock (v0.4.0): stacking an approved submission into the
+ * queue opens nothing, so the operator can keep loading shipments while one runs.
  *
  * **The login budget is per client, and one password is derived at a time.**
  * `clientAddress` resolves the bucket key — the real client behind the loopback
@@ -90,6 +100,17 @@ import { LOGIN_HTML } from './login';
 import { LOCK_BUSY_MESSAGE, withBrowserLock } from './lock';
 import { queueFor } from './queue';
 import { PAGE_HTML } from './page';
+import {
+  LOGIN_INPUT_INVALID_MESSAGE,
+  SESSION_LOGIN_CANCEL_PATH,
+  SESSION_LOGIN_INPUT_PATH,
+  SESSION_LOGIN_SCREEN_PATH,
+  SESSION_LOGIN_START_PATH,
+  SESSION_LOGIN_STATE_PATH,
+  loginInputFrom,
+  productionLoginSession,
+  type LoginSession,
+} from './session-login';
 import { SETTINGS_VERSION, isDuplicateWindowHours, saveSettings } from './settings';
 
 export { CLIENT_JS, LOCK_BUSY_MESSAGE, LOGIN_HTML, PAGE_HTML };
@@ -200,8 +221,14 @@ export interface UnauthorizedBody {
 export interface UiResponse {
   status: number;
   contentType: string;
-  /** Text, always: no route returns file bytes. */
+  /** Text. Always present: a route that answers bytes leaves it empty. */
   body: string;
+  /**
+   * The bytes a route produced **in memory**, for the one route that answers
+   * binary — the renewal screen's PNG. Never bytes read from disk: nothing in this
+   * server serves a file.
+   */
+  bytes?: Uint8Array;
   /** Extra headers. Only `set-cookie` and `location` are ever written. */
   headers?: Record<string, string>;
 }
@@ -280,6 +307,17 @@ function html(body: string): UiResponse {
 
 function javascript(body: string): UiResponse {
   return { status: 200, contentType: 'text/javascript; charset=utf-8', body };
+}
+
+/**
+ * A `200` with bytes taken in memory for this request: the renewal screen.
+ *
+ * `body` stays empty on purpose, so a caller that treats every answer as text
+ * cannot mistake a screenshot for one, and `cache-control: no-store` (set for
+ * every answer in `send`) keeps a frame of the login form out of every cache.
+ */
+function png(bytes: Uint8Array): UiResponse {
+  return { status: 200, contentType: 'image/png', body: '', bytes };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -390,18 +428,29 @@ async function login(body: string, context: RouteContext): Promise<UiResponse> {
 }
 
 /**
- * The whole surface of the page. Eleven routes: the login card, the document,
+ * The whole surface of the page. Sixteen routes: the login card, the document,
  * its script, the login and logout actions, the shipment enqueue action, the
- * queue read, the console snapshot, the agent's settings save and the one
- * explicit session check. Nothing else exists to navigate to, and nothing below
- * exists to fetch.
+ * queue read, the console snapshot, the agent's settings save, the one explicit
+ * session check, and the five that drive a session renewal. Nothing else exists
+ * to navigate to, and nothing below exists to fetch.
  */
-export function createRoutes(deps: ActionDeps): Route[] {
+export interface RouteOptions {
+  /**
+   * The renewal dialog. Defaults to the process-wide one (`productionLoginSession`),
+   * so production needs no wiring; a test injects its own to drive the routes
+   * without opening a browser.
+   */
+  login?: LoginSession;
+}
+
+export function createRoutes(deps: ActionDeps, options: RouteOptions = {}): Route[] {
   const consoleDeps: ConsoleDeps = resolveConsoleDeps({
     recordDir: deps.recordDir,
     ...(deps.settingsPath === undefined ? {} : { settingsPath: deps.settingsPath }),
     ...(deps.console ?? {}),
   });
+  // Named `renewal`: `login` in this file is the password route's handler.
+  const renewal = options.login ?? productionLoginSession();
 
   return [
     {
@@ -545,6 +594,68 @@ export function createRoutes(deps: ActionDeps): Route[] {
         return json(200, { ...outcome.snapshot, check: outcome.check, problems: outcome.problems });
       },
     },
+    {
+      method: 'POST',
+      path: SESSION_LOGIN_START_PATH,
+      purpose:
+        'abre el navegador de la sesion a renovar: toma el mismo lock de un solo Chromium y se queda esperando al operador',
+      public: false,
+      handle: async () => {
+        const started = await renewal.start();
+        // A busy lock is the same 409 and the same sentence as every other
+        // browser route: the refusal says who holds it, and nothing was opened.
+        if (!started.ok) return busy(started.holder);
+        return json(200, started.fact);
+      },
+    },
+    {
+      method: 'GET',
+      path: SESSION_LOGIN_STATE_PATH,
+      purpose:
+        'en que esta la renovacion de sesion: los ocho estados, sin inferir nada desde la pagina',
+      public: false,
+      handle: async () => json(200, renewal.state()),
+    },
+    {
+      method: 'GET',
+      path: SESSION_LOGIN_SCREEN_PATH,
+      purpose:
+        'la pantalla del navegador de sesion: una captura PNG por pedido, tomada en memoria y nunca guardada',
+      public: false,
+      handle: async () => {
+        const shot = await renewal.screen();
+        if (!shot.ok) return json(shot.status, { status: 'unavailable', reason: shot.reason });
+        return png(shot.png);
+      },
+    },
+    {
+      method: 'POST',
+      path: SESSION_LOGIN_INPUT_PATH,
+      purpose:
+        'reenvia un clic, una tecla o un texto al navegador de sesion y devuelve solo el estado nuevo',
+      public: false,
+      handle: async (body) => {
+        const parsed = parseBody(body);
+        // The body is the operator's own typing: its parse error is never quoted
+        // back, only the fixed sentence (S11).
+        if (!parsed.ok) return json(400, { status: 'bad-request', reason: LOGIN_INPUT_INVALID_MESSAGE });
+
+        const command = loginInputFrom(parsed.value);
+        if (command === null) return json(400, { status: 'bad-request', reason: LOGIN_INPUT_INVALID_MESSAGE });
+
+        const answer = await renewal.input(command);
+        if (!answer.ok) return json(answer.status, { status: 'unavailable', reason: answer.reason });
+        return json(200, answer.fact);
+      },
+    },
+    {
+      method: 'POST',
+      path: SESSION_LOGIN_CANCEL_PATH,
+      purpose:
+        'cierra el navegador de la renovacion y deja el archivo de sesion anterior tal como estaba',
+      public: false,
+      handle: async () => json(200, await renewal.cancel()),
+    },
   ];
 }
 
@@ -554,6 +665,10 @@ export function createRoutes(deps: ActionDeps): Route[] {
  * `302` (browser) or `401` (API) as any other protected path. Once authenticated,
  * an unknown path is a 404 and a known exact path with the wrong method is a 405.
  * There is no route that resolves a file name.
+ *
+ * `options` carries the renewal dialog, exactly as `createRoutes` does: production
+ * passes nothing and gets the process-wide one, a test injects a fake so it can
+ * drive the routes without a browser.
  */
 export async function handleRequest(
   method: string,
@@ -561,8 +676,9 @@ export async function handleRequest(
   body: string,
   deps: ActionDeps,
   context: RouteContext,
+  options: RouteOptions = {},
 ): Promise<UiResponse> {
-  const routes = createRoutes(deps);
+  const routes = createRoutes(deps, options);
   const route = routes.find((candidate) => candidate.method === method && routeMatches(candidate, path));
 
   if (route === undefined || !route.public) {
@@ -620,7 +736,7 @@ function send(response: ServerResponse, result: UiResponse): void {
   response.setHeader('referrer-policy', 'no-referrer');
   // Deliberately no access-control-* header: no other origin may drive this page.
   for (const [name, value] of Object.entries(result.headers ?? {})) response.setHeader(name, value);
-  response.end(result.body);
+  response.end(result.bytes ?? result.body);
 }
 
 async function respond(

@@ -26,12 +26,72 @@
  *
  * Exit codes are the script's contract (see its header):
  *   0 usable · 1 unusable · 2 configuration refused · 3 no browser.
+ *
+ * **The probe the renewal dialog uses lives here too**, `probeLoginPage` below.
+ * It is the same `readSessionState` the checks and the runs refuse on
+ * (`src/executor/session.ts`), imported lazily so that importing this module —
+ * which `server.ts` and `main.ts` do at start-up — still loads no Playwright:
+ * `main.ts` only imports the browser stack when a run (or a renewal) begins.
+ * The only addition on top is the 2FA step, so the dialog can say `esperando el
+ * código` instead of `esperando login`; its selectors are the ones
+ * `scripts/session-check.mjs` already uses (lines 59-71 there), which is why they
+ * are named in one place and cross-referenced here.
  */
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import type { Page } from 'playwright';
 
 import { messageOf } from '../executor/errors';
 import { parentOf } from './paths';
+
+/**
+ * The 2FA surfaces, mirrored from `scripts/session-check.mjs:59-71`
+ * (`twoFactorPrompt`). A script cannot be imported from `src/`, so the list is
+ * duplicated here on purpose: the dialog and the ops check must recognise the
+ * same recovery-code form, and a change to one without the other would show up
+ * as a renewal that waits for a password that was already accepted.
+ */
+export const TWO_FACTOR_SELECTORS: readonly string[] = [
+  'input[autocomplete="one-time-code"]',
+  'input[name*="recovery" i]',
+  'input[name*="verification" i]',
+  'input[name*="otp" i]',
+];
+
+/**
+ * What the renewal dialog can tell apart: the four session states plus the one
+ * step the probe otherwise folds into `login-form`.
+ *
+ * `ready` is the completion signal (S9); `login-form` is a password form and
+ * `code-form` the recovery-code step (S8's `esperando el código`). Nothing is
+ * inferred from a timer or from the URL alone: the store's own DOM decides.
+ */
+export type LoginProbeState = 'ready' | 'login' | 'login-form' | 'code-form' | 'no-admin-shell';
+
+/**
+ * One non-polling probe of the login dialog's page.
+ *
+ * The page is opaque here because the caller owns its shape (`session-login.ts`
+ * declares the slice it drives); the only consumer is `readSessionState`, which
+ * needs a real Playwright `Page`. The assertion is the single seam between the
+ * injectable browser surface and the executor's own probe.
+ */
+export async function probeLoginPage(page: unknown): Promise<LoginProbeState> {
+  const { readSessionState } = await import('../executor/session');
+  const playwrightPage = page as Page;
+
+  const state = await readSessionState(playwrightPage);
+  if (state !== 'login-form') return state;
+
+  for (const selector of TWO_FACTOR_SELECTORS) {
+    const count = await playwrightPage
+      .locator(selector)
+      .count()
+      .catch(() => 0);
+    if (count > 0) return 'code-form';
+  }
+  return 'login-form';
+}
 
 /** Where the check history lives. Under `artifacts/`, like every other record. */
 export const SESSION_CHECK_HISTORY_PATH = 'artifacts/ui/session-checks.json';
