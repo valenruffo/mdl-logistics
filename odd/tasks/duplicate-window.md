@@ -72,8 +72,8 @@ nothing, and it is closed on success, on failure and on timeout.
 
 | ID | Task | Specs | Route | State |
 | --- | --- | --- | --- | --- |
-| T1 | Settings store: a validated JSON under `artifacts/`, defaults in code, unreadable values fall back to defaults | S2, S3, S4 | worker | pending |
-| T2 | Gate window: inject the window into `assertNoBlockingPriorAttempt` from its two callers; unparseable stamps stay fail-closed | S1, S2, S5, S6 | worker | pending |
+| T1 | Settings store: a validated JSON under `artifacts/`, defaults in code, unreadable values fall back to defaults | S2, S3, S4 | worker | done — `74c6f9d` |
+| T2 | Gate window: inject the window into `assertNoBlockingPriorAttempt` from its two callers; unparseable stamps stay fail-closed | S1, S2, S5, S6 | worker | done — `74c6f9d` |
 | T3 | Configuración panel in the rail: the window selector, saved on change, the rail reads it back | S3, S4 | worker | pending |
 | T4 | Configuración: "Actualizar token" opens the server's browser, streams its screen, saves the session and closes it by itself | S7-S12 | worker | pending |
 | T5 | Fallback for a session produced outside the app: an authenticated upload of a `storage-state.json`, written atomically at mode 600 | S7, S10 | pending |
@@ -123,3 +123,18 @@ forever-block of an unresolved record; they were right to keep blocking, and the
 spec was wrong to say "does not block anything". The writer's alternative — delete
 its own unresolved-window test — was refused: the coverage is inverted instead, so
 it now asserts that an unresolved record blocks whatever the window says.
+
+L9 (review correction, native): the refuter and both reviewers found one
+introduced CRITICAL. `attemptStampMs` fell back from a created record's unreadable
+`outcome.finishedAt` to `recordedAt` — written before the click, so always older —
+which made a corrupt creation stamp look older than the window and let the
+duplicate through, against S6. Fixed by measuring a created record by its own
+creation stamp only; a new test pins it (`a created record with an unreadable
+creation stamp blocks, however old its attempt stamp is`). Lineage
+`review-1aec51c9429d4990`, correction 46 diff lines, `risk` + `reliability` +
+refuter + targeted validator: approved and the authority burned.
+
+L10 (deploy): `74c6f9d` then `60ec43a` (v0.6.0) rebuilt and recreated on the VPS.
+Verified from the server: commit `60ec43a`, container healthy, image reports
+`0.6.0`, no `artifacts/settings.json` on the volume — which is the disabled
+default, the state the operator asked for. Tests 353/353, typecheck clean.
