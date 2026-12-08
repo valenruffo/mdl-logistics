@@ -17,6 +17,11 @@ import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
 import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
 import { requestFromForm } from "../../../src/ui/form";
 import type { RunRow, RunsResponse } from "../types";
+import {
+  createSessionLogin,
+  SessionLoginError,
+  type SessionLogin,
+} from "./session-login";
 
 /** The small structural surface of an AWS client the handlers need. */
 export interface AwsSender {
@@ -38,6 +43,8 @@ export interface ApiDependencies {
   queueUrl?: string;
   sessionBucket?: string;
   sessionKey?: string;
+  /** Injectable session-renewal service; defaults to the AgentCore live view. */
+  sessionLogin?: SessionLogin;
   now?: () => number;
   createRunId?: () => string;
 }
@@ -298,7 +305,8 @@ export function createApi(deps: ApiDependencies = {}): Hono {
   const tableName = deps.tableName ?? process.env.MDL_RUN_STORE_TABLE ?? DEFAULT_TABLE;
   const queueUrl = deps.queueUrl ?? process.env.MDL_SHIPMENT_QUEUE_URL ?? "";
   const sessionBucket = deps.sessionBucket ?? process.env.MDL_SESSION_BUCKET ?? "";
-  const sessionKey = deps.sessionKey ?? DEFAULT_SESSION_KEY;
+  const sessionKey =
+    deps.sessionKey ?? process.env.MDL_SESSION_KEY ?? DEFAULT_SESSION_KEY;
   const now = deps.now ?? Date.now;
 
   const injectedDynamo = deps.dynamo ?? deps.dynamoClient;
@@ -314,6 +322,10 @@ export function createApi(deps: ApiDependencies = {}): Hono {
     deps.sqs ?? deps.sqsClient ?? (new SQSClient({ region }) as unknown as AwsSender);
   const s3: AwsSender =
     deps.s3 ?? deps.s3Client ?? (new S3Client({ region }) as unknown as AwsSender);
+
+  const sessionLogin =
+    deps.sessionLogin ??
+    createSessionLogin({ s3, region, bucket: sessionBucket, sessionKey, now });
 
   const app = new Hono().basePath("/api");
 
@@ -476,6 +488,52 @@ export function createApi(deps: ApiDependencies = {}): Hono {
             ? 409
             : 500;
     return c.json({ status: result.kind, reason: result.reason }, status);
+  });
+
+  // ------------------------------------------------------------------ login
+  //
+  // The renewal is an interactive AgentCore Browser live view. These routes
+  // only carry short-lived URLs and closed status values; cookie material and
+  // storageState stay server-side. The catch-all auth guard protects them like
+  // every other `/api/*` route.
+
+  function sessionLoginError(c: Context, scope: string, error: unknown) {
+    if (error instanceof SessionLoginError) {
+      // SessionLoginError messages are fixed text chosen by the module; they
+      // never contain signed URLs, cookies or storageState.
+      console.error(scope, { message: error.message });
+      return c.json({ error: error.message }, 500);
+    }
+    // An unexpected error may carry a URL or a response body. Log only its
+    // name and answer with a fixed message.
+    console.error(scope, {
+      name: error instanceof Error ? error.name : "Error",
+    });
+    return c.json({ error: "the session renewal failed" }, 500);
+  }
+
+  app.post("/session/login", async (c) => {
+    try {
+      return c.json(await sessionLogin.start());
+    } catch (error) {
+      return sessionLoginError(c, "POST /api/session/login", error);
+    }
+  });
+
+  app.get("/session/login", async (c) => {
+    try {
+      return c.json(await sessionLogin.status());
+    } catch (error) {
+      return sessionLoginError(c, "GET /api/session/login", error);
+    }
+  });
+
+  app.delete("/session/login", async (c) => {
+    try {
+      return c.json(await sessionLogin.cancel());
+    } catch (error) {
+      return sessionLoginError(c, "DELETE /api/session/login", error);
+    }
   });
 
   app.get("/session", async (c) => {

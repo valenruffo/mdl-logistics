@@ -66,6 +66,19 @@ S12. **No secrets or identities in code.** `COGNITO_CLIENT_ID`,
 `AUTH_TRUST_HOST` come from the environment. Real `.env*` files stay ignored.
 The Cognito button says `Entrar con Cognito` and the nav has a `Salir` control.
 
+S13. **Renewal is interactive and human-driven.** `/session` starts one
+AgentCore Browser session and embeds its signed live view. The operator logs
+in on the store's normal login page using whatever the store offers, including
+an access/recovery key; the app does not automate, prescribe or restrict any
+step, and completion is recognised only when the admin shell is loaded.
+
+S14. **The renewal API carries no session material.** The one in-flight
+renewal is a metadata object (`sessionId`, `browserId`, `startedAt`) under
+`MDL_LOGIN_STATE_KEY`; the exported `storageState` is written directly to
+`MDL_SESSION_BUCKET`/`MDL_SESSION_KEY` with SSE. Responses carry only live-view
+URLs, expiry and status; signed URLs, cookies and storageState stay out of
+logs.
+
 ## Tasks
 
 | ID | Task | Specs | Route | State |
@@ -76,6 +89,7 @@ The Cognito button says `Entrar con Cognito` and the nav has a `Salir` control.
 | D4 | Local run + Amplify deployment | S9 | inline | blocked on D1-D3 and the Amplify app |
 | D5 | Cognito + Auth.js authentication for pages and API | S10, S11, S12 | worker | done |
 | D6 | Real enqueue to SQS, dry-run in Lambda, then a real create with the operator's approval | S5 | inline | blocked on D4 and D5 |
+| D7 | Session renewal through an interactive AgentCore Browser live view | S7, S8, S13, S14 | worker | done |
 
 ## Log
 
@@ -145,3 +159,54 @@ manual zip/CLI deploy command for this app; deployment is a Git-connected
 Amplify app with its SSR service role. Next 16 is outside the managed SSR
 documented range, so the adapter peer range alone does not prove managed
 hosting support.
+
+L6 (D7, decision + evidence): session renewal no longer depends on exporting
+a local profile. `web/src/server/session-login.ts` opens one AgentCore Browser
+session (900 s, 1280×800), connects Playwright over CDP only to open the store
+admin entry, disconnects, and keeps the session for the embedded live view.
+`POST /api/session/login` starts (or re-attaches to) the one renewal and
+returns `{ liveViewUrl, expiresIn: 300 }`; `GET` returns `waiting` with a fresh
+URL, `done` after writing `storage-state.json` with SSE and stopping/clearing
+the session, or `idle`; `DELETE` stops and clears. The existing `GET`/`PUT
+/api/session` behavior is unchanged. `/session` has the primary `Renovar
+sesión` button, the 1280×800 `BrowserLiveView`, 2 s polling, `Cancelar`, and
+the previous file upload relabelled `Reemplazo manual (alternativa)`.
+
+Operator note: the store login does **not** use a classic 2FA code. The
+operator clicks a `clave de acceso/recuperación` link and authenticates with
+it. The live view therefore starts on the normal login page and leaves the
+human completely free to follow that link, type whatever it asks, and
+navigate; the implementation automates no credential, code or navigation
+step and does not restrict where the browser can go. Completion detection
+only recognises the admin shell: the top URL contains
+`/admin/apps/envionube` and not `/auth/login`, and an already-mounted Envío
+Nube frame must not be on a login URL.
+
+Environment: `AWS_REGION`, `MDL_SESSION_BUCKET`,
+`MDL_SESSION_KEY` (default `storage-state.json`), `MDL_LOGIN_STATE_KEY`
+(default `login-session.json`), `MDL_BROWSER_ID` (default
+`mdl_worker-M6VPsSrYYS`, the worker's browser) and `MDL_STORE_ORIGIN`.
+Dependencies installed in `web/`: `bedrock-agentcore@0.6.0` and
+`playwright-core@1.65.2` with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`. The
+installed export map has `./browser/live-view` (not `./live-view`), so the
+client uses `bedrock-agentcore/browser/live-view`. The SDK's typed
+`startSession` option is `viewport`; the SDK maps it to the wire field
+`viewPort`.
+
+Packaging note: the SDK's `BrowserLiveView` imports bare `dcv`/`dcv-ui`, which
+the package does not declare; its copies live under
+`dist/src/tools/browser/live-view/nice-dcv-web-client-sdk` and `dcv-ui` also
+needs Cloudscape. `web/next.config.ts` aliases those local files,
+`web/public/nice-dcv-web-client-sdk` serves the DCV runtime, and
+`@cloudscape-design/components`, `@cloudscape-design/global-styles` and
+`@cloudscape-design/design-tokens` are installed. The client loads the
+component with `next/dynamic` and `ssr: false` because DCV touches browser
+globals.
+
+Evidence: `npm test` in `web/` passed 24/24, including the offline
+`session-login.test.ts` fakes (start persists state, existing state re-attaches,
+waiting returns a fresh URL, the logged-in page writes storageState and clears
+the state, cancel clears, no cookie/signed URL is logged, and the three API
+routes delegate to the injected service). `npm run build` in `web/` passed
+(Next 16.5.1; all routes including `/session` and the `/api/[[...route]]`
+catch-all). No AWS call was made and no commit was created.

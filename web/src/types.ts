@@ -34,3 +34,17 @@ export interface EnqueueResponse {
   state: "enqueued";
   runId: string;
 }
+
+export interface LoginStartResponse {
+  liveViewUrl: string;
+  expiresIn: number;
+}
+
+export type LoginStatusResponse =
+  | { status: "waiting"; liveViewUrl: string }
+  | { status: "done"; expiresAt: number | null }
+  | { status: "idle" };
+
+export interface LoginCancelResponse {
+  status: "cancelled";
+}

@@ -1,14 +1,37 @@
 "use client";
 
-import { useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { SessionResponse } from "@/types";
+import type {
+  LoginStartResponse,
+  LoginStatusResponse,
+  SessionResponse,
+} from "@/types";
 
 const DAY_MS = 86_400_000;
+const POLL_INTERVAL_MS = 2_000;
+const REMOTE_WIDTH = 1280;
+const REMOTE_HEIGHT = 800;
+
+// The DCV client touches browser globals. Keep it out of the server render;
+// this component is the client boundary.
+const BrowserLiveView = dynamic(
+  () =>
+    import("bedrock-agentcore/browser/live-view").then(
+      (module) => module.BrowserLiveView,
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <p className="p-4 text-sm text-muted-foreground">Cargando vista remota…</p>
+    ),
+  },
+);
 
 function expiryLabel(expiresAt: number | null): string {
   if (expiresAt === null) return "desconocido";
@@ -29,20 +52,122 @@ export function SessionPanel({
   const [error, setError] = useState<string | null>(initialError);
   const [status, setStatus] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [hasFile, setHasFile] = useState(false);
+  const [liveViewUrl, setLiveViewUrl] = useState<string | null>(null);
+  const [renewing, setRenewing] = useState(false);
+  const [renewMessage, setRenewMessage] = useState<string | null>(null);
+  const [renewError, setRenewError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
     try {
       const response = await fetch("/api/session", { cache: "no-store" });
       const body = (await response.json()) as SessionResponse | { error?: string };
       if (!response.ok || !("expiresAt" in body)) {
-        setError("error" in body && body.error ? body.error : "No se pudo leer la sesión.");
+        setError(
+          "error" in body && body.error
+            ? body.error
+            : "No se pudo leer la sesión.",
+        );
         return;
       }
       setSession(body);
       setError(null);
     } catch {
       setError("No se pudo contactar al servidor.");
+    }
+  }, []);
+
+  const poll = useCallback(async () => {
+    try {
+      const response = await fetch("/api/session/login", { cache: "no-store" });
+      const body = (await response.json()) as
+        | LoginStatusResponse
+        | { error?: string };
+      if (!response.ok || !("status" in body)) {
+        setRenewError(
+          "error" in body && body.error
+            ? body.error
+            : "No se pudo consultar la renovación.",
+        );
+        return;
+      }
+
+      if (body.status === "done") {
+        setLiveViewUrl(null);
+        setRenewError(null);
+        setRenewMessage("Sesión renovada");
+        await refresh();
+        return;
+      }
+
+      if (body.status === "idle") {
+        setLiveViewUrl(null);
+        setRenewMessage(null);
+        return;
+      }
+
+      // Keep the URL the live view is already connected with. The status route
+      // mints a fresh one for callers that need to reconnect; replacing the
+      // prop every two seconds would restart the DCV authentication.
+      setLiveViewUrl((current) => current ?? body.liveViewUrl);
+    } catch {
+      setRenewError("No se pudo contactar al servidor.");
+    }
+  }, [refresh]);
+
+  // Poll only while the live view is mounted. Setting the same URL again does
+  // not restart the interval; `done`, `idle` and cancel do.
+  useEffect(() => {
+    if (liveViewUrl === null) return;
+    const interval = setInterval(() => {
+      void poll();
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [liveViewUrl, poll]);
+
+  async function startRenewal() {
+    setRenewing(true);
+    setRenewError(null);
+    setRenewMessage(null);
+    try {
+      const response = await fetch("/api/session/login", { method: "POST" });
+      const body = (await response.json()) as
+        | LoginStartResponse
+        | { error?: string };
+      if (!response.ok || !("liveViewUrl" in body)) {
+        setRenewError(
+          "error" in body && body.error
+            ? body.error
+            : "No se pudo iniciar la renovación.",
+        );
+        return;
+      }
+
+      setLiveViewUrl(body.liveViewUrl);
+      setRenewMessage(
+        "Iniciá sesión en la tienda desde la vista remota. Si te ofrece una clave de acceso o recuperación, usala ahí; al volver al panel la sesión se guarda sola.",
+      );
+    } catch {
+      setRenewError("No se pudo contactar al servidor.");
+    } finally {
+      setRenewing(false);
+    }
+  }
+
+  async function cancelRenewal() {
+    setLiveViewUrl(null);
+    setRenewMessage(null);
+    try {
+      const response = await fetch("/api/session/login", { method: "DELETE" });
+      const body = (await response.json()) as { error?: string };
+      if (!response.ok) {
+        setRenewError(body.error ?? "No se pudo cancelar la renovación.");
+        return;
+      }
+      setRenewError(null);
+    } catch {
+      setRenewError("No se pudo contactar al servidor.");
     }
   }
 
@@ -75,6 +200,7 @@ export function SessionPanel({
       setStatus("No se pudo contactar al servidor.");
     } finally {
       setUploading(false);
+      setHasFile(false);
       if (inputRef.current !== null) inputRef.current.value = "";
     }
   }
@@ -87,7 +213,8 @@ export function SessionPanel({
         </CardHeader>
         <CardContent className="flex flex-col gap-2 text-sm">
           <p>
-            <span className="font-medium">Vence en:</span> {expiryLabel(session?.expiresAt ?? null)}
+            <span className="font-medium">Vence en:</span>{" "}
+            {expiryLabel(session?.expiresAt ?? null)}
           </p>
           <p className="font-mono text-xs">
             bucket: {session?.bucket ?? "—"} · key: {session?.key ?? "storage-state.json"}
@@ -98,9 +225,59 @@ export function SessionPanel({
 
       <Card>
         <CardHeader>
-          <CardTitle>Reemplazar storage-state.json</CardTitle>
+          <CardTitle>Renovar sesión</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          <p className="text-sm text-muted-foreground">
+            Abrí la tienda en una vista remota e iniciá sesión como siempre. Si
+            el ingreso ofrece una clave de acceso o recuperación, usala ahí: la
+            ventana deja navegar y escribir libremente hasta volver al panel.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              disabled={renewing || liveViewUrl !== null}
+              onClick={() => void startRenewal()}
+              type="button"
+            >
+              {renewing ? "Abriendo…" : "Renovar sesión"}
+            </Button>
+            {liveViewUrl !== null ? (
+              <Button
+                onClick={() => void cancelRenewal()}
+                type="button"
+                variant="outline"
+              >
+                Cancelar
+              </Button>
+            ) : null}
+          </div>
+          {renewError !== null ? (
+            <p className="text-sm text-red-700">{renewError}</p>
+          ) : null}
+          {renewMessage !== null ? (
+            <p className="text-sm text-muted-foreground">{renewMessage}</p>
+          ) : null}
+          {liveViewUrl !== null ? (
+            <div className="h-[560px] w-full overflow-hidden rounded-md border bg-black">
+              <BrowserLiveView
+                signedUrl={liveViewUrl}
+                remoteWidth={REMOTE_WIDTH}
+                remoteHeight={REMOTE_HEIGHT}
+              />
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Reemplazo manual (alternativa)</CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <p className="text-sm text-muted-foreground">
+            Alternativa a la vista remota: subir un storage-state.json exportado
+            desde una sesión ya iniciada.
+          </p>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="storage-state">Archivo JSON</Label>
             <Input
@@ -111,13 +288,14 @@ export function SessionPanel({
               type="file"
               onChange={(event) => {
                 const file = event.target.files?.[0];
+                setHasFile(file !== undefined);
                 if (file !== undefined) void upload(file);
               }}
             />
           </div>
           <div>
             <Button
-              disabled={uploading || inputRef.current?.files?.length === 0}
+              disabled={uploading || !hasFile}
               onClick={() => inputRef.current?.click()}
               type="button"
               variant="outline"
@@ -125,7 +303,9 @@ export function SessionPanel({
               {uploading ? "Subiendo…" : "Elegir archivo"}
             </Button>
           </div>
-          {status !== null ? <p className="text-sm text-muted-foreground">{status}</p> : null}
+          {status !== null ? (
+            <p className="text-sm text-muted-foreground">{status}</p>
+          ) : null}
         </CardContent>
       </Card>
     </div>

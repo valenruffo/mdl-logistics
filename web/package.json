@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --import tsx --test src/server/api.test.ts"
+    "test": "node --import tsx --test src/server/api.test.ts src/server/session-login.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1186.0",
@@ -15,12 +15,17 @@
     "@aws-sdk/client-sqs": "^3.1186.0",
     "@aws-sdk/lib-dynamodb": "^3.1186.0",
     "@base-ui/react": "^1.9.0",
+    "@cloudscape-design/components": "^3.0.1436",
+    "@cloudscape-design/design-tokens": "^3.0.120",
+    "@cloudscape-design/global-styles": "^1.0.73",
+    "bedrock-agentcore": "^0.6.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "hono": "^5.0.0",
     "lucide-react": "^1.89.0",
     "next": "16.5.1",
     "next-auth": "^5.0.0-beta.32",
+    "playwright-core": "^1.65.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "shadcn": "^4.24.1",
