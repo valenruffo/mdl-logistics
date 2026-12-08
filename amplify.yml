@@ -19,6 +19,10 @@ applications:
             - printf 'MDL_SHIPMENT_QUEUE_URL=%s\n' "$MDL_SHIPMENT_QUEUE_URL" >> .env.production
             - printf 'MDL_SESSION_BUCKET=%s\n' "$MDL_SESSION_BUCKET" >> .env.production
             - printf 'MDL_DUPLICATE_WINDOW_HOURS=%s\n' "$MDL_DUPLICATE_WINDOW_HOURS" >> .env.production
+            - printf 'MDL_STORE_ORIGIN=%s\n' "$MDL_STORE_ORIGIN" >> .env.production
+            - printf 'MDL_BROWSER_ID=%s\n' "$MDL_BROWSER_ID" >> .env.production
+            - printf 'MDL_SESSION_KEY=%s\n' "$MDL_SESSION_KEY" >> .env.production
+            - printf 'MDL_LOGIN_STATE_KEY=%s\n' "$MDL_LOGIN_STATE_KEY" >> .env.production
             - npm run build
       artifacts:
         baseDirectory: .next
