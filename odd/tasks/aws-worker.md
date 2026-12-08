@@ -48,7 +48,7 @@ S8. **No scratch in the repository.** Test messages stay inside the test files.
 | W2 | Worker real journey + dry-run + outcome mapping | S2, S3, S4, S6, S7, S8 | worker | done — `8ad1bdb` |
 | W3 | Ingest form validation and approval hash | S5 | worker | done — `8ad1bdb` |
 | W4 | Real dry-run on AgentCore from Lambda, evidence in logs | S2, S3, S6 | inline | done — 30 s, summary reached, no click |
-| W5 | Real create with the operator's authorization | S2, S4 | inline | blocked on the operator's explicit approval and the duplicate-window choice |
+| W5 | Real create with the operator's authorization | S2, S4 | inline | done — #EM1103, verified in the panel and in DynamoDB |
 
 ## Log
 
@@ -87,8 +87,16 @@ an orphan outcome without an attempt, which the one-item-per-attempt table
 models as an outcome-only item; the harness now preserves an existing attempt
 on write and creates the orphan otherwise. The independent verifier's third
 pass found the three implementation gaps addressed and the post-click `unknown`
-fix intact. W5 is gated on the operator's explicit authorization and on choosing
-`MDL_DUPLICATE_WINDOW_HOURS` (0/24/48, default 0).
+fix intact.
+
+L12 (W5, authorized single create): the operator authorized one test shipment
+with `MDL_DUPLICATE_WINDOW_HOURS=0`. Lambda created #EM1103 in 26.3 s end to end
+(33 s including init). DynamoDB holds exactly one item: outcome `created`,
+`shipmentId: #EM1103`, and the `__open__` sentinel released. The panel's Envío
+Nube frame contains `EM1103` and the test recipient. No second message was sent.
+The worker is left in `create` mode with window 0, as the operator chose. The
+native review remains blocked by the provider's 120 s first-output timeout; the
+independent verifier's verdict is the outside view used here.
 
 L6 (independent verifier, blocking): the `sessionExpired()` check ran before
 `UnknownOutcomeError`, so a post-click failure followed by a login URL became
