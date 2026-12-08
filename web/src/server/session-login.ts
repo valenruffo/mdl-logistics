@@ -60,6 +60,7 @@ export interface BrowserLike {
   startSession(params?: StartSessionParams): Promise<SessionInfo>;
   attachSession(sessionId: string): void;
   stopSession(): Promise<void>;
+  getSession(params?: { sessionId?: string }): Promise<{ status: string }>;
   generateLiveViewUrl(expiresIn?: number): Promise<string>;
   generateWebSocketUrl(): Promise<WebSocketConnection>;
 }
@@ -227,6 +228,24 @@ const defaultConnect: CdpConnector = async (url, headers) => {
   return browser as unknown as ConnectedBrowserLike;
 };
 
+/**
+ * A persisted renewal is only usable while its remote browser session is
+ * READY. TERMINATED/expired sessions and lookup failures both mean the state
+ * is stale; the caller self-heals by stopping best-effort and starting fresh.
+ * No logging: session identifiers stay out of the server logs.
+ */
+async function isSessionReady(
+  client: BrowserLike,
+  sessionId: string,
+): Promise<boolean> {
+  try {
+    const session = await client.getSession({ sessionId });
+    return session.status === "READY";
+  } catch {
+    return false;
+  }
+}
+
 export function createSessionLogin(
   deps: SessionLoginDependencies = {},
 ): SessionLogin {
@@ -359,8 +378,16 @@ export function createSessionLogin(
     const existing = await readState();
     if (existing !== null) {
       const client = await attachedClient(existing);
-      const liveViewUrl = await freshLiveViewUrl(client);
-      return { liveViewUrl, expiresIn: LIVE_VIEW_EXPIRES_IN };
+      if (await isSessionReady(client, existing.sessionId)) {
+        const liveViewUrl = await freshLiveViewUrl(client);
+        return { liveViewUrl, expiresIn: LIVE_VIEW_EXPIRES_IN };
+      }
+
+      // The persisted session is TERMINATED/expired (or cannot be inspected):
+      // self-heal so the next start creates a fresh session instead of signing
+      // a live-view URL for a dead one. Both cleanups are best effort.
+      await client.stopSession().catch(() => {});
+      await deleteState().catch(() => {});
     }
 
     // Resolve configuration before creating anything remote.
@@ -457,6 +484,14 @@ export function createSessionLogin(
     if (state === null) return { status: "idle" };
 
     const client = await attachedClient(state);
+    if (!(await isSessionReady(client, state.sessionId))) {
+      // Stale state must not surface as an inspection failure in the UI; clear
+      // it so the next start begins a fresh renewal.
+      await client.stopSession().catch(() => {});
+      await deleteState().catch(() => {});
+      return { status: "idle" };
+    }
+
     let connection: WebSocketConnection;
     try {
       connection = await client.generateWebSocketUrl();

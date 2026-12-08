@@ -237,3 +237,36 @@ Verification: `npx eslint` on the three changed source files passed;
 `npm test` in `web/` passed 24/24; `npm run build` in `web/` passed (Next
 16.5.1, TypeScript and all routes). No AWS call was made and no commit was
 created.
+
+L8 (D7 follow-up, fix + evidence): the renewal lifecycle could go stale
+without the UI knowing. `login-session.json` in S3 can reference an AgentCore
+Browser session that is already TERMINATED/expired; `start()` blindly attached
+to it and signed a live-view URL, so DCV failed with `code 10`, and `status()`
+then failed to connect CDP and surfaced `the browser session could not be
+inspected`. The browser session is remote state and outlives neither its 900 s
+timeout nor an explicit stop, while the metadata object has no such expiry.
+
+`web/src/server/session-login.ts` now treats readiness as part of the
+persisted state. `BrowserLike` exposes `getSession({ sessionId })`, and the
+non-logging `isSessionReady(client, sessionId)` helper is true only for
+`status === "READY"`; any lookup error is false. When state exists, `start()`
+attaches and checks readiness: READY keeps the existing re-attach path and
+mints a fresh live-view URL; not READY does a best-effort `stopSession()`,
+deletes the stale metadata (also best effort) and falls through to the
+no-state path, creating a fresh session and overwriting the state. `status()`
+checks readiness before CDP: a stale session is stopped best-effort, the state
+is deleted and the result is `{ status: "idle" }`, so the UI resets instead of
+showing an inspection error; READY keeps the existing CDP inspection path
+unchanged. `cancel()` still deletes the state and returns `cancelled` even
+when the session is already dead.
+
+Tests add configurable `getSession` fakes: stale TERMINATED state is replaced
+by a fresh session and new signed URL/state, a throwing `getSession` also
+recovers with a fresh session, and stale `status` returns `idle` and deletes
+the state without touching CDP. Existing re-attach, waiting, completion,
+cancel and no-logging tests pass unchanged.
+
+Verification: `npx eslint src/server/session-login.ts
+src/server/session-login.test.ts` passed; `npm test` in `web/` passed 27/27;
+`npm run build` in `web/` passed (Next 16.5.1, TypeScript and all routes). No
+AWS call was made and no commit was created.

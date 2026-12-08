@@ -89,8 +89,16 @@ class FakeBrowser implements BrowserLike {
   attached: string[] = [];
   stops = 0;
   liveViewUrls: string[] = [];
+  getSessionCalls: (string | undefined)[] = [];
+  getSessionError: Error | null = null;
+  sessionStatus: string;
 
-  constructor(private readonly sessionId: string) {}
+  constructor(
+    private readonly sessionId: string,
+    sessionStatus = "READY",
+  ) {
+    this.sessionStatus = sessionStatus;
+  }
 
   async startSession(params?: StartSessionParams): Promise<SessionInfo> {
     if (params !== undefined) this.starts.push(params);
@@ -107,6 +115,14 @@ class FakeBrowser implements BrowserLike {
 
   async stopSession(): Promise<void> {
     this.stops += 1;
+  }
+
+  async getSession(params?: {
+    sessionId?: string;
+  }): Promise<{ status: string }> {
+    this.getSessionCalls.push(params?.sessionId);
+    if (this.getSessionError !== null) throw this.getSessionError;
+    return { status: this.sessionStatus };
   }
 
   async generateLiveViewUrl(expiresIn?: number): Promise<string> {
@@ -261,14 +277,88 @@ test("start attaches to existing state and mints a fresh URL without a second se
   assert.deepEqual(result, { liveViewUrl: browser.liveViewUrls[0], expiresIn: 300 });
   assert.equal(browser.starts.length, 0);
   assert.deepEqual(browser.attached, ["existing-session"]);
+  assert.deepEqual(browser.getSessionCalls, ["existing-session"]);
   assert.equal(cdp.closes(), 0, "an attach only signs a URL; no CDP connection");
   assert.deepEqual(JSON.parse(s3.objects.get(LOGIN_STATE_KEY)!), existing);
+});
+
+test("start replaces stale state with a fresh session when the persisted session is TERMINATED", async () => {
+  const existing = loginState({ sessionId: "stale-session" });
+  const browser = new FakeBrowser("fresh-session", "TERMINATED");
+  const { service, s3, cdp } = harness({
+    s3: s3Fake({ [LOGIN_STATE_KEY]: existing }),
+    browser,
+  });
+
+  const result = await service.start();
+
+  assert.deepEqual(result, { liveViewUrl: browser.liveViewUrls[0], expiresIn: 300 });
+  assert.deepEqual(browser.attached, ["stale-session"]);
+  assert.deepEqual(browser.getSessionCalls, ["stale-session"]);
+  assert.equal(browser.stops, 1, "the dead session is stopped best-effort");
+  assert.equal(s3.deletes.length, 1);
+  assert.equal(s3.deletes[0]?.input.Key, LOGIN_STATE_KEY);
+  assert.equal(browser.starts.length, 1, "a fresh session is started");
+  assert.deepEqual(cdp.gotos, [ADMIN_URL]);
+
+  const stored = JSON.parse(s3.objects.get(LOGIN_STATE_KEY)!) as LoginState;
+  assert.deepEqual(
+    stored,
+    loginState({
+      sessionId: "fresh-session",
+      startedAt: new Date(NOW).toISOString(),
+    }),
+  );
+  assert.notEqual(stored.sessionId, existing.sessionId);
+});
+
+test("start recovers with a fresh session when getSession throws", async () => {
+  const existing = loginState({ sessionId: "stale-session" });
+  const browser = new FakeBrowser("fresh-session");
+  browser.getSessionError = new Error("session not found");
+  const { service, s3 } = harness({
+    s3: s3Fake({ [LOGIN_STATE_KEY]: existing }),
+    browser,
+  });
+
+  const result = await service.start();
+
+  assert.deepEqual(result, { liveViewUrl: browser.liveViewUrls[0], expiresIn: 300 });
+  assert.equal(browser.stops, 1);
+  assert.equal(s3.deletes.length, 1);
+  assert.equal(browser.starts.length, 1);
+
+  const stored = JSON.parse(s3.objects.get(LOGIN_STATE_KEY)!) as LoginState;
+  assert.deepEqual(
+    stored,
+    loginState({
+      sessionId: "fresh-session",
+      startedAt: new Date(NOW).toISOString(),
+    }),
+  );
 });
 
 test("status is idle when no login state exists", async () => {
   const { service, browser } = harness();
   assert.deepEqual(await service.status(), { status: "idle" });
   assert.equal(browser.attached.length, 0);
+});
+
+test("status returns idle and deletes stale state when the session is not ready", async () => {
+  const browser = new FakeBrowser("session-1", "TERMINATED");
+  const { service, s3, cdp } = harness({
+    s3: s3Fake({ [LOGIN_STATE_KEY]: loginState() }),
+    browser,
+  });
+
+  assert.deepEqual(await service.status(), { status: "idle" });
+  assert.deepEqual(browser.getSessionCalls, ["session-1"]);
+  assert.equal(browser.stops, 1, "the dead session is stopped best-effort");
+  assert.equal(s3.objects.has(LOGIN_STATE_KEY), false);
+  assert.equal(s3.deletes.length, 1);
+  assert.equal(cdp.urlsSeen.length, 0, "stale state never reaches CDP");
+  assert.equal(cdp.closes(), 0);
+  assert.equal(browser.liveViewUrls.length, 0);
 });
 
 test("status waits on the login page and returns a fresh live-view URL", async () => {
