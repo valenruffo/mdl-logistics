@@ -84,6 +84,7 @@ export interface ContextLike {
   pages(): PageLike[];
   newPage(): Promise<PageLike>;
   storageState(): Promise<unknown>;
+  addCookies?(cookies: unknown[]): Promise<void>;
 }
 
 export interface ConnectedBrowserLike {
@@ -354,6 +355,27 @@ export function createSessionLogin(
     }
   }
 
+  /**
+   * Read the same storage-state object the worker uses. A missing, unreadable
+   * or malformed object means an empty browser context, never a logged error
+   * or exposed session material.
+   */
+  async function readStorageState(): Promise<unknown | null> {
+    const target = requireBucket();
+    try {
+      const response = await s3.send(
+        new GetObjectCommand({ Bucket: target, Key: sessionKey }),
+      );
+      const body = isRecord(response) ? response["Body"] : undefined;
+      const transform = isRecord(body) ? body["transformToString"] : undefined;
+      if (typeof transform !== "function") return null;
+      const text = await (transform as () => Promise<string>).call(body);
+      return JSON.parse(text) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
   async function attachedClient(state: LoginState): Promise<BrowserLike> {
     const client = await createBrowser({ region, identifier: state.browserId });
     try {
@@ -425,6 +447,18 @@ export function createSessionLogin(
           throw new Error("the browser session has no context");
         }
         const page = context.pages()[0] ?? (await context.newPage());
+        const storageState = await readStorageState();
+        if (
+          isRecord(storageState) &&
+          Array.isArray(storageState["cookies"]) &&
+          typeof context.addCookies === "function"
+        ) {
+          try {
+            await context.addCookies(storageState["cookies"]);
+          } catch {
+            // The operator can still authenticate manually in the live view.
+          }
+        }
         await page.goto(target, {
           waitUntil: "domcontentloaded",
           timeout: ADMIN_NAVIGATION_TIMEOUT_MS,

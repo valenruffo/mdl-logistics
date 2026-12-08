@@ -144,6 +144,8 @@ interface CdpFake {
   setUrl(url: string): void;
   closes(): number;
   gotos: string[];
+  cookiesAdded: unknown[][];
+  events: string[];
   urlsSeen: string[];
   headersSeen: Record<string, string>[];
 }
@@ -152,10 +154,13 @@ function cdpFake(options: {
   url?: string;
   frames?: string[];
   storageState?: unknown;
+  addCookiesError?: Error;
 } = {}): CdpFake {
   let currentUrl = options.url ?? `${ADMIN_URL}#/dashboard`;
   let closes = 0;
   const gotos: string[] = [];
+  const cookiesAdded: unknown[][] = [];
+  const events: string[] = [];
   const urlsSeen: string[] = [];
   const headersSeen: Record<string, string>[] = [];
   const frames = (options.frames ?? []).map((url) => ({ url: () => url }));
@@ -164,6 +169,7 @@ function cdpFake(options: {
     url: () => currentUrl,
     goto: async (url: string) => {
       gotos.push(url);
+      events.push("goto");
       currentUrl = `${ADMIN_URL}#/dashboard`;
       return null;
     },
@@ -173,6 +179,11 @@ function cdpFake(options: {
     pages: () => [page],
     newPage: async () => page,
     storageState: async () => options.storageState ?? { cookies: [] },
+    addCookies: async (cookies: unknown[]) => {
+      cookiesAdded.push(cookies);
+      events.push("addCookies");
+      if (options.addCookiesError !== undefined) throw options.addCookiesError;
+    },
   };
   const browser: ConnectedBrowserLike = {
     contexts: () => [context],
@@ -193,6 +204,8 @@ function cdpFake(options: {
     },
     closes: () => closes,
     gotos,
+    cookiesAdded,
+    events,
     urlsSeen,
     headersSeen,
   };
@@ -254,6 +267,7 @@ test("start creates a browser session, stores metadata and returns a signed URL"
   assert.equal(browser.starts[0]?.timeout, 900);
   assert.deepEqual(browser.starts[0]?.viewport, { width: 1280, height: 800 });
   assert.deepEqual(cdp.gotos, [ADMIN_URL]);
+  assert.deepEqual(cdp.cookiesAdded, [], "missing storage state is an empty context");
   assert.deepEqual(cdp.urlsSeen, [
     "wss://browser.example/automation?token=automation-secret",
   ]);
@@ -264,6 +278,70 @@ test("start creates a browser session, stores metadata and returns a signed URL"
   const stored = JSON.parse(s3.objects.get(LOGIN_STATE_KEY)!) as LoginState;
   assert.deepEqual(stored, loginState({ startedAt: new Date(NOW).toISOString() }));
   assert.equal(s3.puts[0]?.input.ServerSideEncryption, "AES256");
+});
+
+test("start adds the stored cookies before opening the admin app", async () => {
+  const storageState = {
+    cookies: [
+      { name: "admn_session", value: COOKIE_SECRET, domain: "store.example" },
+      { name: "other", value: "OTHER_SECRET", domain: "store.example" },
+    ],
+    origins: [],
+  };
+  const s3 = s3Fake({ [SESSION_KEY]: storageState });
+  const cdp = cdpFake();
+  const { service, browser } = harness({ s3, cdp });
+
+  const result = await service.start();
+
+  assert.deepEqual(result, { liveViewUrl: browser.liveViewUrls[0], expiresIn: 300 });
+  assert.deepEqual(cdp.cookiesAdded, [storageState.cookies]);
+  assert.deepEqual(cdp.events, ["addCookies", "goto"]);
+  assert.deepEqual(
+    s3.puts.map((put) => put.input.Key),
+    [LOGIN_STATE_KEY],
+    "renewal does not persist a second copy of the storage state",
+  );
+});
+
+test("start ignores malformed storage state and still opens the admin app", async (t) => {
+  const cases = [
+    ["invalid JSON", "{"],
+    ["invalid shape", JSON.stringify({ cookies: "not-an-array" })],
+  ] as const;
+
+  for (const [name, contents] of cases) {
+    await t.test(name, async () => {
+      const s3 = s3Fake();
+      s3.objects.set(SESSION_KEY, contents);
+      const cdp = cdpFake();
+      const { service, browser } = harness({ s3, cdp });
+
+      const result = await service.start();
+
+      assert.deepEqual(result, {
+        liveViewUrl: browser.liveViewUrls[0],
+        expiresIn: 300,
+      });
+      assert.deepEqual(cdp.cookiesAdded, []);
+      assert.deepEqual(cdp.gotos, [ADMIN_URL]);
+    });
+  }
+});
+
+test("start still opens the admin app when stored cookies cannot be added", async () => {
+  const storageState = {
+    cookies: [{ name: "admn_session", value: COOKIE_SECRET }],
+  };
+  const s3 = s3Fake({ [SESSION_KEY]: storageState });
+  const cdp = cdpFake({ addCookiesError: new Error("invalid cookie") });
+  const { service, browser } = harness({ s3, cdp });
+
+  const result = await service.start();
+
+  assert.deepEqual(result, { liveViewUrl: browser.liveViewUrls[0], expiresIn: 300 });
+  assert.deepEqual(cdp.cookiesAdded, [storageState.cookies]);
+  assert.deepEqual(cdp.gotos, [ADMIN_URL]);
 });
 
 test("start attaches to existing state and mints a fresh URL without a second session", async () => {
@@ -478,6 +556,7 @@ test("no cookie value, signed URL or automation material is logged", async () =>
       ],
     };
     const { service } = harness({
+      s3: s3Fake({ [SESSION_KEY]: storageState }),
       cdp: cdpFake({
         url: `${ADMIN_URL}#/dashboard`,
         storageState,

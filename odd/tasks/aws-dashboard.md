@@ -270,3 +270,34 @@ Verification: `npx eslint src/server/session-login.ts
 src/server/session-login.test.ts` passed; `npm test` in `web/` passed 27/27;
 `npm run build` in `web/` passed (Next 16.5.1, TypeScript and all routes). No
 AWS call was made and no commit was created.
+
+L9 (D7 follow-up, fix + evidence): the live-view login prompt was not evidence
+of an expired session. A read-only AgentCore probe confirmed that the S3
+`storage-state.json` still loaded the authenticated admin app, but `start()`
+opened the remote browser without injecting those cookies and then navigated.
+The human therefore saw a fresh login page even though the persisted session
+was usable.
+
+`web/src/server/session-login.ts` now reads the same
+`MDL_SESSION_BUCKET`/`MDL_SESSION_KEY` object through `GetObject` before
+navigation. When it contains a `cookies` array, `start()` calls the optional
+`context.addCookies(cookies)` before `page.goto(ADMIN_APP...)`; the S3 object
+remains the only source of truth and no second copy is persisted. Missing,
+unreadable or malformed storage state, an unavailable `addCookies`, and an
+`addCookies` failure all fall back silently to an empty context so the human
+can still log in manually in the live view. No error, signed URL or cookie
+material is logged.
+
+Expiry caveat: `admn_session` can be expired while `site_session` still
+authenticates the admin panel. The old single-cookie expiry label can
+therefore say `vencida` even when the panel works; that label is not proof
+that the whole browser session is unusable.
+
+Tests prove the stored cookies are added before `goto`, malformed storage
+state does not block start, an `addCookies` failure does not block start, and
+the no-logging path now reads the S3 storage state too.
+
+Verification: `npx eslint src/server/session-login.ts
+src/server/session-login.test.ts` in `web/` passed; `npm test` in `web/`
+passed 32/32; `npm run build` in `web/` passed (Next 16.5.1, TypeScript and
+all routes). No AWS call was made and no commit was created.
