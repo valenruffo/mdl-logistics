@@ -43,8 +43,8 @@ put would reintroduce the forever-block v0.6.0 removed.
 
 | ID | Task | Specs | Route | Commit |
 |---|---|---|---|---|
-| T1 | `src/cli/runStore.ts` + file backend; `runRecord.ts` delegates to it as documented wrappers | S1, S2, S4 | worker | pending |
-| T2 | Conformance suite in `tests/unit/run-store.test.ts`, wired into `npm test` | S3 | worker | pending |
+| T1 | `src/cli/runStore.ts` + file backend; `runRecord.ts` delegates to it as documented wrappers | S1, S2, S4 | worker | done — `ce002b6` |
+| T2 | Conformance suite in `tests/unit/run-store.test.ts`, wired into `npm test` | S3 | worker | done — `ce002b6` |
 | T3 | DynamoDB adapter + table + conform test runner | S3, S5 | worker | blocked on explicit authorization to create AWS resources |
 | T4 | Production switch on the VPS: run the conformance suite against a real table with today's records imported | S3, S5 | inline | blocked on T3 and on an import dry run |
 
@@ -91,3 +91,9 @@ L4 (state): no AWS resource has been created. The account is `945211380396`,
 region `us-east-2`, `dev-cli` with PowerUser + IAMFull; AgentCore responds in
 `us-east-2` and is denied by the organization's SCP in `us-east-1`
 (`docs/adr/0001-runner-hosting.md`, section 6b).
+
+L5 (verification, T1-T2, `ce002b6`): 402/402 tests, typecheck clean,
+`src/cli/gates.ts` and `tests/unit/run-record.test.ts` byte-identical, all legacy
+`runRecord` exports preserved by name and behaviour. The writer's own report
+flags that `run-record.test.ts` leaves `mdl-run-records-*` temp directories
+behind; pre-existing, not introduced here.
