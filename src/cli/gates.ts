@@ -41,8 +41,7 @@ import {
   type ApprovalPayload,
   type SucursalApprovalPayload,
 } from '../executor/approval';
-import { SUCURSAL_CARRIER_NAME } from '../executor/envioNube';
-import { CARRIER_NAME } from '../core/carrier';
+import { CARRIER_NAME, SUCURSAL_CARRIER_NAME } from '../core/carrier';
 
 /** The word the operator types after the postal code to authorize the creation. */
 export const CONFIRMATION_WORD = 'crear';

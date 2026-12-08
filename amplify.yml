@@ -5,6 +5,7 @@ applications:
       phases:
         preBuild:
           commands:
+            - npm ci --prefix ..
             - npm ci
         build:
           commands:

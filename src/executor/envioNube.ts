@@ -1,5 +1,5 @@
 import type { Frame, Locator, Page } from 'playwright';
-import { CARRIER_NAME } from '../core/carrier';
+import { CARRIER_NAME, SUCURSAL_CARRIER_NAME } from '../core/carrier';
 import type { PackageDefaults } from '../core/config';
 import { sameText, normalizeText, textContains } from '../core/normalize';
 import type { ShipmentRequest, SucursalShipmentRequest } from '../core/types';
@@ -151,7 +151,7 @@ export const AGENCY_ROUTES = {
 } as const;
 
 /** The carrier card approved for sucursal (S8), matched by accessible name. */
-export const SUCURSAL_CARRIER_NAME = 'Andreani a sucursal';
+export { SUCURSAL_CARRIER_NAME } from '../core/carrier';
 
 /**
  * The section heading screen Q renders only after the postal-code quote
