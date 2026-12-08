@@ -20,18 +20,19 @@
  * run for the same message hash (`assertNoBlockingPriorAttempt`). Reading is
  * fail-closed: an unparseable record aborts the run instead of quietly
  * disappearing from the gate.
+ *
+ * This module is the public façade. The storage seam and the default file
+ * backend live in `./runStore`; the legacy exports here keep their original
+ * signatures so every caller can migrate independently.
  */
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-
 import type { ApprovalPayload, SucursalApprovalPayload } from '../executor/approval';
-import { GateRefused } from './gates';
 import type { ExistingRun, RunOutcomeStatus } from './gates';
+import { fileRunStore } from './runStore';
+
+export { attemptRecordPath, outcomeRecordPath } from './runStore';
 
 /** Where run records live. Fixed: no environment variable, no flag. */
 export const RUN_RECORD_DIR = 'artifacts/run-records';
-
-const OUTCOME_SUFFIX = '.outcome.json';
-const ATTEMPT_SUFFIX = '.json';
 
 /** The pre-click record. Never rewritten: the outcome goes in its own file. */
 export interface ApprovalRunRecord {
@@ -82,39 +83,14 @@ export interface RunOutcomeRecord {
   durationMs?: number | null;
 }
 
-export function attemptRecordPath(dir: string, runId: string): string {
-  return `${dir}/${runId}${ATTEMPT_SUFFIX}`;
-}
-
-export function outcomeRecordPath(dir: string, runId: string): string {
-  return `${dir}/${runId}${OUTCOME_SUFFIX}`;
-}
-
 /** Writes the pre-click record and returns its path. */
 export async function writeAttemptRecord(dir: string, record: ApprovalRunRecord): Promise<string> {
-  await mkdir(dir, { recursive: true });
-  const target = attemptRecordPath(dir, record.runId);
-  await writeFile(target, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8' });
-  return target;
+  return fileRunStore(dir).writeAttempt(record);
 }
 
 /** Adds the outcome next to the pre-click record. The pre-click file is left intact. */
 export async function writeOutcomeRecord(dir: string, outcome: RunOutcomeRecord): Promise<string> {
-  await mkdir(dir, { recursive: true });
-  const target = outcomeRecordPath(dir, outcome.runId);
-  await writeFile(target, `${JSON.stringify(outcome, null, 2)}\n`, { encoding: 'utf8' });
-  return target;
-}
-
-const OUTCOME_STATUSES: readonly RunOutcomeStatus[] = ['created', 'unknown', 'not-created'];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function textOf(source: Record<string, unknown>, key: string): string | null {
-  const value = source[key];
-  return typeof value === 'string' ? value : null;
+  return fileRunStore(dir).writeOutcome(outcome);
 }
 
 /**
@@ -124,98 +100,5 @@ function textOf(source: Record<string, unknown>, key: string): string | null {
  * for a message that may already have a shipment.
  */
 export async function loadRunRecords(dir: string): Promise<ExistingRun[]> {
-  let entries: string[];
-  try {
-    entries = await readdir(dir);
-  } catch (error) {
-    if (isMissingFile(error)) return [];
-    throw new GateRefused(`could not read the run-record directory ${dir}`, [describeError(error)]);
-  }
-
-  const attempts = entries.filter((name) => name.endsWith(ATTEMPT_SUFFIX) && !name.endsWith(OUTCOME_SUFFIX)).sort();
-  const outcomes = new Set(entries.filter((name) => name.endsWith(OUTCOME_SUFFIX)));
-
-  const records: ExistingRun[] = [];
-  for (const name of attempts) {
-    const runId = name.slice(0, -ATTEMPT_SUFFIX.length);
-    const path = `${dir}/${name}`;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(path, { encoding: 'utf8' }));
-    } catch (error) {
-      throw new GateRefused(`the run record ${path} could not be parsed`, [
-        describeError(error),
-        'the record may describe a shipment that already exists, so the run stops instead of guessing',
-      ]);
-    }
-
-    if (!isRecord(parsed) || textOf(parsed, 'messageHash') === null || textOf(parsed, 'approvalHash') === null) {
-      throw new GateRefused(`the run record ${path} could not be parsed`, [
-        'expected an object with at least messageHash and approvalHash',
-        'the record may describe a shipment that already exists, so the run stops instead of guessing',
-      ]);
-    }
-
-    const confirmation = isRecord(parsed['confirmation']) ? parsed['confirmation'] : null;
-    const record: ExistingRun = {
-      runId: textOf(parsed, 'runId') ?? runId,
-      recordedAt: textOf(parsed, 'recordedAt') ?? '(not recorded)',
-      messageHash: textOf(parsed, 'messageHash') ?? '',
-      approvalHash: textOf(parsed, 'approvalHash') ?? '',
-      confirmationToken:
-        confirmation === null
-          ? ''
-          : (textOf(confirmation, 'typed') ?? textOf(confirmation, 'expected') ?? ''),
-      outcome: null,
-    };
-
-    const outcomeName = `${runId}${OUTCOME_SUFFIX}`;
-    if (outcomes.has(outcomeName)) {
-      records.push({ ...record, outcome: await readOutcome(`${dir}/${outcomeName}`) });
-    } else {
-      records.push(record);
-    }
-  }
-
-  return records;
-}
-
-async function readOutcome(path: string): Promise<ExistingRun['outcome']> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await readFile(path, { encoding: 'utf8' }));
-  } catch (error) {
-    throw new GateRefused(`the run outcome ${path} could not be parsed`, [
-      describeError(error),
-      'an unreadable outcome is treated as unresolved, and an unreadable record stops the run',
-    ]);
-  }
-
-  if (!isRecord(parsed)) {
-    throw new GateRefused(`the run outcome ${path} could not be parsed`, ['expected a JSON object']);
-  }
-
-  const status = textOf(parsed, 'status');
-  if (status === null || !OUTCOME_STATUSES.includes(status as RunOutcomeStatus)) {
-    throw new GateRefused(`the run outcome ${path} has an unusable status`, [
-      `received: ${JSON.stringify(parsed['status'] ?? null)}`,
-      `expected one of: ${OUTCOME_STATUSES.join(', ')}`,
-    ]);
-  }
-
-  return {
-    status: status as RunOutcomeStatus,
-    finishedAt: textOf(parsed, 'finishedAt') ?? '(not recorded)',
-    shipmentId: textOf(parsed, 'shipmentId'),
-  };
-}
-
-function isMissingFile(error: unknown): boolean {
-  return isRecord(error) && error['code'] === 'ENOENT';
-}
-
-function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
+  return fileRunStore(dir).loadAll();
 }
