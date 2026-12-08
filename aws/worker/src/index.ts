@@ -12,7 +12,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 import { computeAnyApprovalHash } from '../../../src/cli/gates';
-import { ExecutorError, PreClickAbortError, UnknownOutcomeError, messageOf } from '../../../src/executor/errors';
+import { ExecutorError, PreClickAbortError, UnknownOutcomeError, detailsOf, messageOf } from '../../../src/executor/errors';
 import { requestFromForm } from '../../../src/ui/form';
 import { runCreate, runDryRun, type CreateRunResult, type DryRunResult } from '../../../src/executor/run';
 import type { AnyShipmentRequest } from '../../../src/core/types';
@@ -642,7 +642,7 @@ async function handler(event: SQSEvent): Promise<void> {
     try {
       prepared = prepareShipment(message);
     } catch (error) {
-      console.error(`Refusing run ${message.runId}: ${messageOf(error)}`);
+      console.error(`Refusing run ${message.runId}: ${messageOf(error)}`, JSON.stringify(detailsOf(error)));
       continue;
     }
 

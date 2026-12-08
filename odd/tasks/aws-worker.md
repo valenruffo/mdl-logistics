@@ -44,11 +44,11 @@ S8. **No scratch in the repository.** Test messages stay inside the test files.
 
 | ID | Task | Specs | Route | State |
 |---|---|---|---|---|
-| W1 | Executor page injection + tests | S1, S6 | worker | pending |
-| W2 | Worker real journey + dry-run + outcome mapping | S2, S3, S4, S6, S7, S8 | worker | pending |
-| W3 | Ingest form validation and approval hash | S5 | worker | pending |
-| W4 | Real dry-run on AgentCore from Lambda, evidence in logs | S2, S3, S6 | inline | blocked on W1-W3 |
-| W5 | Real create with the operator's authorization | S2, S4 | inline | blocked on W4 and the operator |
+| W1 | Executor page injection + tests | S1, S6 | worker | done — `8ad1bdb` |
+| W2 | Worker real journey + dry-run + outcome mapping | S2, S3, S4, S6, S7, S8 | worker | done — `8ad1bdb` |
+| W3 | Ingest form validation and approval hash | S5 | worker | done — `8ad1bdb` |
+| W4 | Real dry-run on AgentCore from Lambda, evidence in logs | S2, S3, S6 | inline | done — 30 s, summary reached, no click |
+| W5 | Real create with the operator's authorization | S2, S4 | inline | blocked on the operator's explicit approval |
 
 ## Log
 
@@ -63,3 +63,17 @@ browser session, loaded 68 cookies from S3, reached the Tiendanube admin panel
 L3 (decision): the placeholder is replaced by `src/executor`'s real journey via
 an injected page, not by a Lambda copy of the executor. Two copies of the
 form-filling logic would drift, and the drift would show up as a wrong shipment.
+
+L4 (evidence, W4): `dryrun-004` ran on Lambda in `dry-run` mode with
+`MDL_WORKER_MODE=dry-run`: session loaded from S3 (68 cookies), AgentCore
+session started, admin panel loaded, and `runDryRun` stopped at the summary
+with the create button present. Total 30,053 ms, init 685 ms, no click. The
+table held 0 items before and after. The first attempt to test was rejected
+before the browser opened because the AWS CLI on Windows double-encoded the
+province's UTF-8 in the test file; real browser POSTs do not go through that
+path. Recorded so the next tester uses an ASCII payload.
+
+L5 (finding, fixed): a session expiry was first written as a fourth outcome
+status, which `loadRunRecords` would have refused forever. It now persists as
+`not-created` (the gate's vocabulary) with a top-level `sessionExpired: true`
+attribute, and the ingest retries it instead of blocking.

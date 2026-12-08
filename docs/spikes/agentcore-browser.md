@@ -56,3 +56,22 @@ await page.goto('https://tienda.mitiendanube.com/admin/...');
 ## Conclusión
 
 **El camino está libre para migrar a AWS.** El worker Lambda puede usar Playwright + AgentCore Browser exactamente como usa Chromium local hoy. La sesión de Tiendanube se inyecta como cookies y funciona.
+
+## Actualización: el flujo real corre en Lambda (W4)
+
+El worker desplegado ejecutó `runDryRun` completo con el executor real:
+
+```
+Loaded 68 cookies
+Browser session started
+Admin panel loaded, session valid
+Dry run stopped at summary (dryrun-004); create button present: true
+Duration: 30,053 ms (init 685 ms)
+```
+
+- **30 s** de punta a punta, con margen de sobra para el timeout de 300 s.
+- El dry-run **no escribió intento ni outcome**: la tabla quedó en 0.
+- El botón de crear estaba presente y **no se clickeó**.
+
+La latencia del flujo de creación (click + detalle) se mide cuando el operador
+autorice un envío real.
