@@ -127,6 +127,16 @@ export function SessionPanel({
     return () => clearInterval(interval);
   }, [liveViewUrl, poll]);
 
+  // The live view is a full-screen modal; keep the page behind it still.
+  useEffect(() => {
+    if (liveViewUrl === null) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [liveViewUrl]);
+
   async function startRenewal() {
     setRenewing(true);
     setRenewError(null);
@@ -251,62 +261,12 @@ export function SessionPanel({
             >
               {renewing ? "Abriendo…" : "Renovar sesión"}
             </Button>
-            {liveViewUrl !== null ? (
-              <Button
-                onClick={() => void cancelRenewal()}
-                type="button"
-                variant="outline"
-              >
-                Cancelar
-              </Button>
-            ) : null}
           </div>
-          {renewError !== null ? (
+          {renewError !== null && liveViewUrl === null ? (
             <p className="text-sm text-red-700">{renewError}</p>
           ) : null}
-          {renewMessage !== null ? (
+          {renewMessage !== null && liveViewUrl === null ? (
             <p className="text-sm text-muted-foreground">{renewMessage}</p>
-          ) : null}
-          {liveViewUrl !== null ? (
-            <div className="flex flex-col gap-2">
-              {liveViewError !== null ? (
-                <div
-                  className="flex flex-wrap items-center gap-2"
-                  role="alert"
-                >
-                  <p className="text-sm text-red-700">{liveViewError}</p>
-                  <Button
-                    disabled={renewing}
-                    onClick={() => void retryLiveView()}
-                    type="button"
-                    variant="outline"
-                  >
-                    {renewing ? "Reintentando…" : "Reintentar"}
-                  </Button>
-                </div>
-              ) : !liveViewConnected ? (
-                <p className="text-sm text-muted-foreground">Conectando…</p>
-              ) : null}
-              <div className="h-[560px] w-full overflow-hidden rounded-md border bg-black">
-                <DcvLiveView
-                  signedUrl={liveViewUrl}
-                  remoteWidth={REMOTE_WIDTH}
-                  remoteHeight={REMOTE_HEIGHT}
-                  onConnected={() => {
-                    setLiveViewConnected(true);
-                    setLiveViewError(null);
-                  }}
-                  onError={(message) => {
-                    setLiveViewConnected(false);
-                    setLiveViewError(message);
-                  }}
-                  onDisconnected={() => {
-                    setLiveViewConnected(false);
-                    setLiveViewError("La vista remota se desconectó.");
-                  }}
-                />
-              </div>
-            </div>
           ) : null}
         </CardContent>
       </Card>
@@ -350,6 +310,84 @@ export function SessionPanel({
           ) : null}
         </CardContent>
       </Card>
+
+      {liveViewUrl !== null ? (
+        <div
+          aria-labelledby="live-view-title"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex flex-col bg-background"
+          role="dialog"
+        >
+          <header className="flex flex-wrap items-start justify-between gap-3 border-b px-4 py-3">
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <h2 className="text-lg font-semibold" id="live-view-title">
+                Renovar sesión
+              </h2>
+              <p
+                className={
+                  liveViewError !== null
+                    ? "text-sm text-red-700"
+                    : "text-sm text-muted-foreground"
+                }
+                role={liveViewError !== null ? "alert" : undefined}
+              >
+                {liveViewError ??
+                  (liveViewConnected
+                    ? "Vista remota conectada."
+                    : "Conectando…")}
+              </p>
+              {renewError !== null ? (
+                <p className="text-sm text-red-700" role="alert">
+                  {renewError}
+                </p>
+              ) : null}
+              {renewMessage !== null ? (
+                <p className="text-sm text-muted-foreground">
+                  {renewMessage}
+                </p>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {liveViewError !== null ? (
+                <Button
+                  disabled={renewing}
+                  onClick={() => void retryLiveView()}
+                  type="button"
+                  variant="outline"
+                >
+                  {renewing ? "Reintentando…" : "Reintentar"}
+                </Button>
+              ) : null}
+              <Button
+                onClick={() => void cancelRenewal()}
+                type="button"
+                variant="outline"
+              >
+                Cancelar
+              </Button>
+            </div>
+          </header>
+          <div className="min-h-0 flex-1 overflow-hidden bg-black">
+            <DcvLiveView
+              signedUrl={liveViewUrl}
+              remoteWidth={REMOTE_WIDTH}
+              remoteHeight={REMOTE_HEIGHT}
+              onConnected={() => {
+                setLiveViewConnected(true);
+                setLiveViewError(null);
+              }}
+              onError={(message) => {
+                setLiveViewConnected(false);
+                setLiveViewError(message);
+              }}
+              onDisconnected={() => {
+                setLiveViewConnected(false);
+                setLiveViewError("La vista remota se desconectó.");
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

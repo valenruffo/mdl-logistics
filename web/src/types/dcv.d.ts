@@ -51,8 +51,20 @@ declare module "dcv" {
     httpExtraSearchParams?: HttpExtraSearchParamsCallback;
   }
 
+  export interface DisplayLayout {
+    name: string;
+    rect: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    };
+    primary: boolean;
+  }
+
   export interface Connection {
     disconnect(): void;
+    requestDisplayLayout(layout: DisplayLayout[]): Promise<void>;
   }
 
   export interface ConnectionObservers {

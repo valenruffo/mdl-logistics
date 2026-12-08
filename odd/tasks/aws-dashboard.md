@@ -210,3 +210,30 @@ the state, cancel clears, no cookie/signed URL is logged, and the three API
 routes delegate to the injected service). `npm run build` in `web/` passed
 (Next 16.5.1; all routes including `/session` and the `/api/[[...route]]`
 catch-all). No AWS call was made and no commit was created.
+
+L7 (D7 follow-up, fix + evidence): two production symptoms remained in the
+embedded live view. The remote desktop painted one frame and then froze
+(frozen video), and the fixed-size 1280×800 view occupied only about 70% of the
+available width instead of using the viewport (70%-width symptom).
+
+`web/src/components/dcv-live-view.tsx` now makes the same best-effort
+`requestDisplayLayout([{ name: "Main Display", rect: { x: 0, y: 0, width,
+height }, primary: true }])` call as the official wrapper once
+`dcv.connect` resolves, with sync/async failures swallowed so they cannot break
+the connection; `web/src/types/dcv.d.ts` types that method. The component keeps
+a stable target id, measures its container with `ResizeObserver` plus window
+resize, and scales the exact 1280×800 target with top-left transform origin
+inside a scaled wrapper so it fits centered without clipping or scrollbars.
+
+`web/src/components/session-panel.tsx` now renders the live view in a
+full-screen `fixed inset-0 z-50` modal with `role="dialog"`,
+`aria-modal="true"`, a header containing the title, connection/error state,
+`Cancelar` and (when there is a live-view error) `Reintentar`, and a
+`flex-1 min-h-0` body. Body scroll is locked while the modal is open and the
+previous inline overflow is restored on close/unmount. The existing 2 s polling
+and the `current ?? body.liveViewUrl` stability rule are unchanged.
+
+Verification: `npx eslint` on the three changed source files passed;
+`npm test` in `web/` passed 24/24; `npm run build` in `web/` passed (Next
+16.5.1, TypeScript and all routes). No AWS call was made and no commit was
+created.
