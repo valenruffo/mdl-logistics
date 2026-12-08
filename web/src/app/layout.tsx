@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Geist, Geist_Mono } from "next/font/google";
+import { auth, signOut } from "@/auth";
+import { Button } from "@/components/ui/button";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -18,7 +20,9 @@ export const metadata: Metadata = {
   description: "Panel operativo de corridas de envío",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default async function RootLayout({ children }: LayoutProps<"/">) {
+  const session = await auth();
+
   return (
     <html
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
@@ -28,15 +32,30 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <header className="border-b">
           <nav className="mx-auto flex w-full max-w-7xl items-center gap-5 px-4 py-3 text-sm">
             <span className="font-semibold">MDL</span>
-            <Link className="hover:underline" href="/">
-              Encolar
-            </Link>
-            <Link className="hover:underline" href="/runs">
-              Corridas
-            </Link>
-            <Link className="hover:underline" href="/session">
-              Sesión
-            </Link>
+            {session ? (
+              <>
+                <Link className="hover:underline" href="/">
+                  Encolar
+                </Link>
+                <Link className="hover:underline" href="/runs">
+                  Corridas
+                </Link>
+                <Link className="hover:underline" href="/session">
+                  Sesión
+                </Link>
+                <form
+                  action={async () => {
+                    "use server";
+                    await signOut({ redirectTo: "/" });
+                  }}
+                  className="ml-auto"
+                >
+                  <Button size="sm" type="submit" variant="ghost">
+                    Salir
+                  </Button>
+                </form>
+              </>
+            ) : null}
           </nav>
         </header>
         {children}

@@ -1,0 +1,33 @@
+version: 1
+# Build settings for Amplify Hosting managed Next.js SSR.
+#
+# The Amplify app is configured as a monorepo with app root `web`, so commands
+# and paths in this buildspec are relative to `web/`.
+frontend:
+  phases:
+    preBuild:
+      commands:
+        - npm ci
+    build:
+      commands:
+        - npm run build
+  artifacts:
+    baseDirectory: .next
+    files:
+      - "**/*"
+  cache:
+    paths:
+      - node_modules/**/*
+  # Environment variables the app needs. Set the values in the Amplify
+  # console; secrets (COGNITO_CLIENT_SECRET, AUTH_SECRET) must never be
+  # committed here:
+  #
+  #   AWS_REGION
+  #   MDL_RUN_STORE_TABLE
+  #   MDL_SHIPMENT_QUEUE_URL
+  #   MDL_SESSION_BUCKET
+  #   COGNITO_CLIENT_ID
+  #   COGNITO_CLIENT_SECRET
+  #   COGNITO_ISSUER
+  #   AUTH_SECRET
+  #   AUTH_TRUST_HOST

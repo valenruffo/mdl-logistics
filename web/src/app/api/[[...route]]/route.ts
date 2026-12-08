@@ -1,10 +1,15 @@
+import { auth } from "@/auth";
 import { app } from "@/server/api";
+import { handleApiRequest } from "@/server/auth-guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 async function handler(request: Request): Promise<Response> {
-  return app.fetch(request);
+  return handleApiRequest(request, {
+    auth: () => auth(),
+    fetchApi: (guardedRequest) => app.fetch(guardedRequest),
+  });
 }
 
 export {

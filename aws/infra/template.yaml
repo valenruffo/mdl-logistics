@@ -112,6 +112,61 @@ Resources:
             Path: /api/shipments
             Method: POST
 
+# Dashboard authentication — one admin-created operator, no self-registration.
+  # More users can be added later to the same pool without an app change.
+  DashboardUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    Properties:
+      UserPoolName: mdl-logistics-users
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+
+  DashboardUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: mdl-dashboard
+      UserPoolId: !Ref DashboardUserPool
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      CallbackURLs:
+        - http://localhost:3100/api/auth/callback/cognito
+        - https://agents.mujeresdelinaje.store/api/auth/callback/cognito
+      LogoutURLs:
+        - http://localhost:3100/
+        - https://agents.mujeresdelinaje.store/
+      SupportedIdentityProviders:
+        - COGNITO
+
+  DashboardUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub mdl-logistics-${AWS::AccountId}
+      UserPoolId: !Ref DashboardUserPool
+
 Outputs:
   SessionBucketName:
     Value: !Ref SessionBucket
@@ -119,3 +174,15 @@ Outputs:
     Value: !Ref ShipmentQueue
   WorkerFunctionName:
     Value: !Ref ShipmentWorker
+  UserPoolId:
+    Description: Cognito user pool for the dashboard
+    Value: !Ref DashboardUserPool
+  UserPoolClientId:
+    Description: Cognito app client used by Auth.js
+    Value: !Ref DashboardUserPoolClient
+  UserPoolDomain:
+    Description: Cognito hosted UI domain prefix
+    Value: !Ref DashboardUserPoolDomain
+  UserPoolIssuer:
+    Description: OIDC issuer URL for Auth.js
+    Value: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${DashboardUserPool}

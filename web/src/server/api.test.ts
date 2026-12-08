@@ -13,6 +13,7 @@ import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
 import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
 import { requestFromForm, type FormValues } from "../../../src/ui/form";
 import { createApi, type AwsSender } from "./api";
+import { handleApiRequest, isAuthApiPath } from "./auth-guard";
 
 const RUN_ID = "2026-02-01T00-00-00-000Z-test";
 const MESSAGE = "Pedido de prueba para encolar";
@@ -422,4 +423,61 @@ test("session PUT writes valid JSON with server-side encryption", async () => {
   assert.equal(input.Key, SESSION_KEY);
   assert.equal(input.ServerSideEncryption, "AES256");
   assert.deepEqual(JSON.parse(String(input.Body)), storageState);
+});
+
+// --------------------------------------------------------------------- auth
+
+test("the catch-all returns 401 before app.fetch for unauthenticated API routes", async () => {
+  let fetches = 0;
+  const deps = {
+    auth: async () => null,
+    fetchApi: () => {
+      fetches += 1;
+      return new Response("should not be reached");
+    },
+  };
+
+  const runs = await handleApiRequest(new Request("http://dashboard.local/api/runs"), deps);
+  assert.equal(runs.status, 401);
+  assert.deepEqual(await runs.json(), { error: "unauthorized" });
+
+  const shipments = await handleApiRequest(
+    new Request("http://dashboard.local/api/shipments", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: MESSAGE }),
+    }),
+    deps,
+  );
+  assert.equal(shipments.status, 401);
+  assert.deepEqual(await shipments.json(), { error: "unauthorized" });
+  assert.equal(fetches, 0, "app.fetch must not run without a session");
+});
+
+test("Auth.js routes stay public while the guard fails closed on auth errors", async () => {
+  assert.equal(isAuthApiPath("/api/auth"), true);
+  assert.equal(isAuthApiPath("/api/auth/session"), true);
+  assert.equal(isAuthApiPath("/api/auth/callback/cognito"), true);
+  assert.equal(isAuthApiPath("/api/auth-extra"), false);
+
+  const publicAuth = await handleApiRequest(
+    new Request("http://dashboard.local/api/auth/session"),
+    {
+      auth: async () => null,
+      fetchApi: () => Response.json({ ok: true }),
+    },
+  );
+  assert.equal(publicAuth.status, 200);
+  assert.deepEqual(await publicAuth.json(), { ok: true });
+
+  const failedAuth = await handleApiRequest(
+    new Request("http://dashboard.local/api/runs"),
+    {
+      auth: async () => {
+        throw new Error("auth configuration missing");
+      },
+      fetchApi: () => new Response("should not be reached"),
+    },
+  );
+  assert.equal(failedAuth.status, 401);
 });
