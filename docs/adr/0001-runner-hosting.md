@@ -42,7 +42,7 @@ the single-browser invariant, the fail-closed duplicate gate, and the human rene
 | Invariants | In-process `browserLock` | Same, one task | Distributed lease in DynamoDB |
 | Failure surface | One machine, one log | One machine, one log | Queue, DLQ, conditional writes, remote browser |
 | Ops burden | Dockerfile, session file by hand | Dockerfile, task definition | IaC, IAM, AgentCore sessions, Cognito/Cloudflare |
-| Latency per run | Local to the store | Local to the store | WAN (us-east-1 → store), to be measured |
+| Latency per run | Local to the store | Local to the store | WAN (us-east-2 → store), to be measured |
 
 Option A keeps working and is not being depreciated by this ADR; it is what runs today. Option B
 buys "no Chromium to maintain" at the price of an always-on task, which contradicts the reason for
@@ -145,7 +145,7 @@ read-only probe, and any failure re-opens this ADR rather than being worked arou
 
 1. **AgentCore exposes a CDP endpoint that Playwright can attach to**, and a context can be created
    with **cookies injected** from the operator's `storageState`. Without this, D5 collapses.
-2. **Measured latency** of the real 40-step flow from `us-east-1` to the store. If a run goes from
+2. **Measured latency** of the real 40-step flow from `us-east-2` to the store. If a run goes from
    ~16–35 s to beyond ~90 s, the operator experience changes and the decision is revisited.
 3. **Traces and screenshots remain downloadable** while the browser is remote. Debugging a selector
    without them is guesswork, and selectors do change.
@@ -169,6 +169,27 @@ loses a race. Each of those is a place where a duplicate shipment can be born. T
 therefore **not** a port — it is a re-earning of three guarantees, and it deserves to be sliced and
 reviewed that way. Debugging also moves: no `docker compose exec`, no local trace file, one more
 vendor between the operator and their store's admin panel.
+
+## 6b. Region evidence (checked on the account)
+
+The region named by this ADR changed from `us-east-1` to **`us-east-2`** after a read-only check
+on account `945211380396` on 2026-12-05:
+
+- `aws bedrock-agentcore-control list-browser-profiles --region us-east-2` answered `200` with
+  `profileSummaries: []` — the caller may list and there are no profiles yet.
+- The same call in `us-east-1` was refused with an **explicit deny in a service control policy**
+  (`arn:aws:organizations::165692247597:policy/o-yo6pat0uwa/service_control_policy/p-azf0h6h8`).
+  That is an organization-level policy, not an IAM grant, so no amount of user permissions fixes
+  it from inside this account.
+
+So every AWS resource this ADR describes lives in **`us-east-2`**, the CLI's configured region.
+A future move back to `us-east-1` is not an infrastructure change: it is an SCP change outside
+this account, and it would re-open the decision.
+
+The word "AgentCore" here names **Bedrock AgentCore Browser**, the managed browser the worker
+attaches to with `connectOverCDP`. It does **not** name AgentCore Runtime, Strands, or any
+orchestrating agent: nothing chooses a click, a tool or a next step. That part was rejected by
+R12 and by the deterministic tests long before this ADR existed.
 
 ## 7. What would reverse this decision
 
