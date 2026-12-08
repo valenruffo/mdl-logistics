@@ -11,6 +11,8 @@ secrets/
 **/storageState*.json
 **/*storage-state*.json
 session/
+!web/src/app/session/
+!web/src/app/session/**
 **/auth/*.json
 
 # Test and run artifacts: PII and tokens (R11, R15)
