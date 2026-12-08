@@ -45,6 +45,17 @@ below names the item shape, the key, the attributes, the access patterns and the
 handoff for 1b, including the guard that a naive `attribute_not_exists(messageHash)`
 put would reintroduce the forever-block v0.6.0 removed.
 
+S6. **One truth in production.** When `MDL_RUN_STORE=dynamodb`, the gate, the
+console's run list and every write use the same store; no surface keeps reading
+the files. The console therefore reads raw documents from the store
+(`listDocuments`), and the file backend's own console behavior is preserved.
+
+S7. **A human can always resolve.** Whatever the store, a run left `unknown` or
+`attempted-unresolved` can be resolved as `not-created` or `created` from the
+console through an authenticated route that writes the outcome to the store in
+force (`recordedBy: 'human'`). An already-resolved run refuses a second
+resolution, and `created` requires a shipment id.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -52,7 +63,10 @@ put would reintroduce the forever-block v0.6.0 removed.
 | T1 | `src/cli/runStore.ts` + file backend; `runRecord.ts` delegates to it as documented wrappers | S1, S2, S4 | worker | done — `ce002b6` |
 | T2 | Conformance suite in `tests/unit/run-store.test.ts`, wired into `npm test` | S3 | worker | done — `ce002b6` |
 | T3 | DynamoDB adapter + table + conform test runner | S3, S5 | worker | done — `82b3ea3` (table authorized 2026-12-05) |
-| T4 | Import today's records, compare, then decide whether production reads the table | S3, S5 | inline | imported and compared; production switch awaits the operator's decision |
+| T4 | Import today's records, compare, then decide whether production reads the table | S3, S5 | inline | imported and compared; **discarded by the operator: no migration** |
+| T5 | Raw documents for the console (`listDocuments`) on both stores | S6 | worker | in progress |
+| T6 | Human resolution route/UI over the active store + `MDL_RUN_STORE` selection | S7 | worker | in progress |
+| T7 | Fresh start: delete the 17 imported items, deploy `file`, flip to `dynamodb`, verify with a new run | S6, S7 | inline | blocked on T5, T6 and the operator's authorization to delete the imported copy |
 
 ## DynamoDB design (for 1b, not built in this slice)
 
@@ -111,6 +125,24 @@ integration conformance 16/16 against the real table, with the table counted at
 integration test refuses to run without `MDL_RUN_STORE_TABLE=mdl-shipment-attempts`
 and never prints other items. No real record has been imported, and production
 still reads and writes the files.
+
+L8 (decision, authorized): the cutover is complete, not a flag flip. The
+console reads raw records and the operator resolves an unknown by writing an
+outcome file; both are part of the switch or the system has two truths and an
+unresolvable gate. The operator picked "Construir el cutover completo" over
+leaving the table as a copy or dual-writing without moving the gate.
+
+L9 (verbatim, the operator drops the history): "peor que es el cutover no
+entiedo apra que es? osea toda LA DATA QUE HAY AHORA ME CHUPA UN HUEVO, no me
+interesa migrar nada, empezamos de 0". There is no migration. The 17 imported
+items are a test copy, not history to preserve; T7 deletes them (with the
+operator's explicit confirmation, because it is a delete) and the system starts
+empty. The files under `artifacts/run-records` stay as an untouched backup on
+the VPS and are no longer read.
+
+The two units already in flight are unaffected: T5 (the console reads raw
+documents from the active store) and T6 (human resolution plus
+`MDL_RUN_STORE=file|dynamodb`) are needed whether the table is empty or full.
 
 L7 (import and comparison, authorized by the operator): the 17 attempts and
 17 outcomes were copied from the container to a temporary directory (the VPS
