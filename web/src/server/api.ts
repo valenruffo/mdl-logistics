@@ -67,6 +67,28 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * The diagnostic shape for a caught error: its message and, when the error
+ * carries one, its `details` array. Only these fields are logged; request
+ * bodies, storageState and record contents must stay out of the logs.
+ */
+function logCaughtError(scope: string, error: unknown): void {
+  let message: string;
+  if (error instanceof Error) {
+    message = error.message;
+  } else if (isRecord(error) && typeof error["message"] === "string") {
+    message = error["message"];
+  } else {
+    message = String(error);
+  }
+
+  const details = isRecord(error) ? error["details"] : undefined;
+  console.error(scope, {
+    message,
+    ...(Array.isArray(details) ? { details: [...details] } : {}),
+  });
+}
+
 function safeDuration(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
@@ -364,6 +386,7 @@ export function createApi(deps: ApiDependencies = {}): Hono {
       const records = await runStore.loadAll();
       assertNoBlockingPriorAttempt(records, messageHash, DUPLICATE_WINDOW_DISABLED);
     } catch (error) {
+      logCaughtError("POST /api/shipments", error);
       if (error instanceof GateRefused) {
         return c.json(
           {
@@ -405,6 +428,7 @@ export function createApi(deps: ApiDependencies = {}): Hono {
         }),
       );
     } catch (error) {
+      logCaughtError("POST /api/shipments enqueue", error);
       return c.json(
         { status: "failed", reason: `the shipment could not be enqueued: ${messageOf(error)}` },
         500,
@@ -420,6 +444,7 @@ export function createApi(deps: ApiDependencies = {}): Hono {
     try {
       documents = await runStore.listDocuments();
     } catch (error) {
+      logCaughtError("GET /api/runs", error);
       return c.json(
         { status: "failed", reason: `the run records could not be read: ${messageOf(error)}` },
         500,
@@ -464,6 +489,7 @@ export function createApi(deps: ApiDependencies = {}): Hono {
         new GetObjectCommand({ Bucket: sessionBucket, Key: sessionKey }),
       );
     } catch (error) {
+      logCaughtError("GET /api/session", error);
       const name = isRecord(error) ? error["name"] : null;
       if (name === "NoSuchKey" || name === "NotFound") {
         return c.json({ error: "the session file does not exist" }, 404);
@@ -480,14 +506,16 @@ export function createApi(deps: ApiDependencies = {}): Hono {
     let text: string;
     try {
       text = await (transform as () => Promise<string>).call(body);
-    } catch {
+    } catch (error) {
+      logCaughtError("GET /api/session body", error);
       return c.json({ error: "the session file could not be read" }, 500);
     }
 
     let storageState: unknown;
     try {
       storageState = JSON.parse(text);
-    } catch {
+    } catch (error) {
+      logCaughtError("GET /api/session parse", error);
       return c.json({ error: "the session file is not valid JSON" }, 500);
     }
 
@@ -519,7 +547,8 @@ export function createApi(deps: ApiDependencies = {}): Hono {
           ServerSideEncryption: "AES256",
         }),
       );
-    } catch {
+    } catch (error) {
+      logCaughtError("PUT /api/session", error);
       return c.json({ error: "the session file could not be written" }, 500);
     }
 
