@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { SendMessageCommand } from "@aws-sdk/client-sqs";
+import { NextRequest } from "next/server";
 
 import {
   computeAnyApprovalHash,
@@ -12,6 +13,7 @@ import {
 import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
 import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
 import { requestFromForm, type FormValues } from "../../../src/ui/form";
+import { authorized } from "../auth";
 import { createApi, type AwsSender } from "./api";
 import { handleApiRequest, isAuthApiPath } from "./auth-guard";
 
@@ -426,6 +428,125 @@ test("session PUT writes valid JSON with server-side encryption", async () => {
 });
 
 // --------------------------------------------------------------------- auth
+
+async function withAuthUrl(
+  value: string | undefined,
+  run: () => void | Promise<void>,
+): Promise<void> {
+  const previous = process.env.AUTH_URL;
+  if (value === undefined) delete process.env.AUTH_URL;
+  else process.env.AUTH_URL = value;
+
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete process.env.AUTH_URL;
+    else process.env.AUTH_URL = previous;
+  }
+}
+
+test("unauthenticated pages redirect to AUTH_URL and preserve the requested path", async () => {
+  await withAuthUrl("https://dashboard.example", async () => {
+    const response = await authorized({
+      auth: null,
+      request: new NextRequest("http://localhost:3000/runs?status=open"),
+    });
+
+    assert.ok(response instanceof Response);
+    assert.equal(response.status, 307);
+    const location = response.headers.get("location");
+    assert.ok(location);
+    const signIn = new URL(location);
+    assert.equal(signIn.origin, "https://dashboard.example");
+    assert.equal(signIn.pathname, "/signin");
+    assert.deepEqual([...signIn.searchParams.keys()], ["callbackUrl"]);
+    assert.equal(
+      signIn.searchParams.get("callbackUrl"),
+      "https://dashboard.example/runs?status=open",
+    );
+  });
+});
+
+test("AUTH_URL ignores hostile forwarded hosts in the sign-in callback", async () => {
+  await withAuthUrl("https://dashboard.example", async () => {
+    const response = await authorized({
+      auth: null,
+      request: new NextRequest("http://localhost:3000/shipments/new?draft=1", {
+        headers: {
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "evil.example",
+        },
+      }),
+    });
+
+    assert.ok(response instanceof Response);
+    const location = response.headers.get("location");
+    assert.ok(location);
+    const signIn = new URL(location);
+    assert.equal(signIn.origin, "https://dashboard.example");
+    assert.equal(
+      signIn.searchParams.get("callbackUrl"),
+      "https://dashboard.example/shipments/new?draft=1",
+    );
+  });
+});
+
+test("the callback stays on the public origin even for a scheme-relative path", async () => {
+  await withAuthUrl("https://dashboard.example", async () => {
+    const response = await authorized({
+      auth: null,
+      request: new NextRequest("http://localhost:3000//evil.example/phish"),
+    });
+
+    assert.ok(response instanceof Response);
+    const location = response.headers.get("location");
+    assert.ok(location);
+    const callback = new URL(new URL(location).searchParams.get("callbackUrl")!);
+    assert.equal(callback.origin, "https://dashboard.example");
+    assert.equal(callback.pathname, "//evil.example/phish");
+  });
+});
+
+test("forwarded headers provide the origin fallback and API routes stay JSON 401", async () => {
+  await withAuthUrl(undefined, async () => {
+    const page = await authorized({
+      auth: null,
+      request: new NextRequest("http://localhost:3000/runs", {
+        headers: {
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "forwarded.example",
+        },
+      }),
+    });
+    assert.ok(page instanceof Response);
+    const location = page.headers.get("location");
+    assert.ok(location);
+    assert.equal(new URL(location).origin, "https://forwarded.example");
+
+    const api = await authorized({
+      auth: null,
+      request: new NextRequest("http://localhost:3000/api/runs?status=open"),
+    });
+    assert.ok(api instanceof Response);
+    assert.equal(api.status, 401);
+    assert.deepEqual(await api.json(), { error: "unauthorized" });
+    assert.equal(api.headers.get("location"), null);
+  });
+});
+
+test("authenticated pages and Auth.js endpoints remain authorized", async () => {
+  const page = await authorized({
+    auth: { user: { name: "Ana" }, expires: "2026-02-01T00:00:00.000Z" },
+    request: new NextRequest("http://localhost:3000/runs"),
+  });
+  assert.equal(page, true);
+
+  const authEndpoint = await authorized({
+    auth: null,
+    request: new NextRequest("http://localhost:3000/api/auth/session"),
+  });
+  assert.equal(authEndpoint, true);
+});
 
 test("the catch-all returns 401 before app.fetch for unauthenticated API routes", async () => {
   let fetches = 0;
