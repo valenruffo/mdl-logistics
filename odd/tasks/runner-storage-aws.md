@@ -30,6 +30,12 @@ its outcome join; a pre-click record without an outcome blocks; labels point at
 the record and its outcome. Any future adapter (DynamoDB) must pass the same
 suite unchanged.
 
+Two deliberate differences from the file layout are part of the contract, not
+bugs: a reused `runId` refuses instead of being overwritten (the never-rewrite
+rule, made real), and an outcome for a run that has no attempt refuses instead
+of becoming an orphan file. The file layout cannot represent an orphan either:
+`loadRunRecords` ignores an `.outcome.json` with no attempt next to it.
+
 S4. **No cloud, no SDK, no network in this slice.** 1a creates no AWS resource,
 adds no dependency and makes no network call. The tests run offline in the
 ordinary suite.
@@ -45,8 +51,8 @@ put would reintroduce the forever-block v0.6.0 removed.
 |---|---|---|---|---|
 | T1 | `src/cli/runStore.ts` + file backend; `runRecord.ts` delegates to it as documented wrappers | S1, S2, S4 | worker | done — `ce002b6` |
 | T2 | Conformance suite in `tests/unit/run-store.test.ts`, wired into `npm test` | S3 | worker | done — `ce002b6` |
-| T3 | DynamoDB adapter + table + conform test runner | S3, S5 | worker | blocked on explicit authorization to create AWS resources |
-| T4 | Production switch on the VPS: run the conformance suite against a real table with today's records imported | S3, S5 | inline | blocked on T3 and on an import dry run |
+| T3 | DynamoDB adapter + table + conform test runner | S3, S5 | worker | done — `82b3ea3` (table authorized 2026-12-05) |
+| T4 | Production switch on the VPS: run the conformance suite against a real table with today's records imported | S3, S5 | inline | blocked on an explicit authorization to import the real records |
 
 ## DynamoDB design (for 1b, not built in this slice)
 
@@ -97,3 +103,11 @@ L5 (verification, T1-T2, `ce002b6`): 402/402 tests, typecheck clean,
 `runRecord` exports preserved by name and behaviour. The writer's own report
 flags that `run-record.test.ts` leaves `mdl-run-records-*` temp directories
 behind; pre-existing, not introduced here.
+
+L6 (verification, T3, `82b3ea3`): table `mdl-shipment-attempts` created in
+`us-east-2`, on-demand, PITR ENABLED. `npm test` 426/426 (offline) and the
+integration conformance 16/16 against the real table, with the table counted at
+0 items before and after: the suite cleans up exactly what it writes. The
+integration test refuses to run without `MDL_RUN_STORE_TABLE=mdl-shipment-attempts`
+and never prints other items. No real record has been imported, and production
+still reads and writes the files.
