@@ -20,17 +20,12 @@ const REMOTE_HEIGHT = 800;
 
 // The DCV client touches browser globals. Keep it out of the server render;
 // this component is the client boundary.
-const BrowserLiveView = dynamic(
+const DcvLiveView = dynamic(
   () =>
-    import("bedrock-agentcore/browser/live-view").then(
-      (module) => module.BrowserLiveView,
+    import("@/components/dcv-live-view").then(
+      (module) => module.DcvLiveView,
     ),
-  {
-    ssr: false,
-    loading: () => (
-      <p className="p-4 text-sm text-muted-foreground">Cargando vista remota…</p>
-    ),
-  },
+  { ssr: false },
 );
 
 function expiryLabel(expiresAt: number | null): string {
@@ -54,6 +49,8 @@ export function SessionPanel({
   const [uploading, setUploading] = useState(false);
   const [hasFile, setHasFile] = useState(false);
   const [liveViewUrl, setLiveViewUrl] = useState<string | null>(null);
+  const [liveViewConnected, setLiveViewConnected] = useState(false);
+  const [liveViewError, setLiveViewError] = useState<string | null>(null);
   const [renewing, setRenewing] = useState(false);
   const [renewMessage, setRenewMessage] = useState<string | null>(null);
   const [renewError, setRenewError] = useState<string | null>(null);
@@ -95,6 +92,8 @@ export function SessionPanel({
 
       if (body.status === "done") {
         setLiveViewUrl(null);
+        setLiveViewConnected(false);
+        setLiveViewError(null);
         setRenewError(null);
         setRenewMessage("Sesión renovada");
         await refresh();
@@ -103,6 +102,8 @@ export function SessionPanel({
 
       if (body.status === "idle") {
         setLiveViewUrl(null);
+        setLiveViewConnected(false);
+        setLiveViewError(null);
         setRenewMessage(null);
         return;
       }
@@ -130,6 +131,8 @@ export function SessionPanel({
     setRenewing(true);
     setRenewError(null);
     setRenewMessage(null);
+    setLiveViewConnected(false);
+    setLiveViewError(null);
     try {
       const response = await fetch("/api/session/login", { method: "POST" });
       const body = (await response.json()) as
@@ -155,8 +158,15 @@ export function SessionPanel({
     }
   }
 
+  async function retryLiveView() {
+    setLiveViewUrl(null);
+    await startRenewal();
+  }
+
   async function cancelRenewal() {
     setLiveViewUrl(null);
+    setLiveViewConnected(false);
+    setLiveViewError(null);
     setRenewMessage(null);
     try {
       const response = await fetch("/api/session/login", { method: "DELETE" });
@@ -258,12 +268,44 @@ export function SessionPanel({
             <p className="text-sm text-muted-foreground">{renewMessage}</p>
           ) : null}
           {liveViewUrl !== null ? (
-            <div className="h-[560px] w-full overflow-hidden rounded-md border bg-black">
-              <BrowserLiveView
-                signedUrl={liveViewUrl}
-                remoteWidth={REMOTE_WIDTH}
-                remoteHeight={REMOTE_HEIGHT}
-              />
+            <div className="flex flex-col gap-2">
+              {liveViewError !== null ? (
+                <div
+                  className="flex flex-wrap items-center gap-2"
+                  role="alert"
+                >
+                  <p className="text-sm text-red-700">{liveViewError}</p>
+                  <Button
+                    disabled={renewing}
+                    onClick={() => void retryLiveView()}
+                    type="button"
+                    variant="outline"
+                  >
+                    {renewing ? "Reintentando…" : "Reintentar"}
+                  </Button>
+                </div>
+              ) : !liveViewConnected ? (
+                <p className="text-sm text-muted-foreground">Conectando…</p>
+              ) : null}
+              <div className="h-[560px] w-full overflow-hidden rounded-md border bg-black">
+                <DcvLiveView
+                  signedUrl={liveViewUrl}
+                  remoteWidth={REMOTE_WIDTH}
+                  remoteHeight={REMOTE_HEIGHT}
+                  onConnected={() => {
+                    setLiveViewConnected(true);
+                    setLiveViewError(null);
+                  }}
+                  onError={(message) => {
+                    setLiveViewConnected(false);
+                    setLiveViewError(message);
+                  }}
+                  onDisconnected={() => {
+                    setLiveViewConnected(false);
+                    setLiveViewError("La vista remota se desconectó.");
+                  }}
+                />
+              </div>
             </div>
           ) : null}
         </CardContent>

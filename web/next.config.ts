@@ -2,9 +2,9 @@ import path from "node:path";
 
 import type { NextConfig } from "next";
 
-// The SDK's BrowserLiveView imports the DCV web client through the bare
-// specifiers `dcv` and `dcv-ui`, but does not declare them as dependencies.
-// They ship inside the package, so the browser build resolves them from there.
+// The local live view imports the DCV web client through the bare `dcv`
+// specifier. The SDK ships inside `bedrock-agentcore`, so the browser build
+// resolves it from the vendored assets.
 const agentCoreDist = path.join(
   __dirname,
   "node_modules/bedrock-agentcore/dist/src",
@@ -32,7 +32,6 @@ const nextConfig: NextConfig = {
         "tools/browser/live-view/index.js",
       ),
       dcv: path.join(dcvAssets, "dcvjs-esm/dcv.js"),
-      "dcv-ui": path.join(dcvAssets, "dcv-ui/dcv-ui.js"),
     };
     return config;
   },
