@@ -15,6 +15,7 @@ import {
   DynamoDBDocumentClient,
   PutCommand,
   ScanCommand,
+  TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 
@@ -33,7 +34,27 @@ export interface DynamoRunStoreOptions {
   region?: string;
   /** Injectable for offline tests; the ambient credential chain is used otherwise. */
   client?: DynamoDBDocumentClient;
+  /**
+   * Reserve one open attempt per message hash with the `__open__` sentinel.
+   * Defaults to true. A caller that needs the raw document semantics (the
+   * conformance suite, for example) can turn it off.
+   */
+  openAttemptGuard?: boolean;
 }
+
+export interface DynamoRunStore extends RunStore {
+  /** Writes the outcome and, for session expiry, the top-level attempt marker. */
+  writeOutcome(
+    outcome: RunOutcomeRecord,
+    options?: { sessionExpired?: boolean },
+  ): Promise<string>;
+}
+
+/**
+ * Sort key of the per-message open-attempt reservation. It lives in the same
+ * partition as the attempts but is not a run; readers must skip it.
+ */
+export const OPEN_ATTEMPT_RUN_ID = '__open__';
 
 const OUTCOME_STATUSES: readonly RunOutcomeStatus[] = ['created', 'unknown', 'not-created'];
 
@@ -67,6 +88,28 @@ function toPlain<T>(value: T): T {
 
 function isConditionalCheckFailed(error: unknown): boolean {
   return isRecord(error) && error['name'] === 'ConditionalCheckFailedException';
+}
+
+/** A transaction canceled because one of its conditional puts did not hold. */
+function isTransactionConditionalFailure(error: unknown): boolean {
+  if (!isRecord(error) || error['name'] !== 'TransactionCanceledException') return false;
+  const reasons = error['CancellationReasons'];
+  if (!Array.isArray(reasons)) return true;
+  return reasons.some(
+    (reason) => isRecord(reason) && reason['Code'] === 'ConditionalCheckFailed',
+  );
+}
+
+/**
+ * Injected test doubles are sometimes deliberately minimal. A client that
+ * cannot execute a transaction keeps the legacy document behavior; production
+ * DynamoDB always supports TransactWriteCommand, so the reservation is in
+ * force there.
+ */
+function isUnsupportedTransaction(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const message = typeof error['message'] === 'string' ? error['message'] : '';
+  return /does not implement|not implemented|unsupported/i.test(message);
 }
 
 interface RawDocumentRead {
@@ -125,11 +168,18 @@ function compareRuns(left: ExistingRun, right: ExistingRun): number {
   return 0;
 }
 
-export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
+export function dynamoRunStore(options: DynamoRunStoreOptions): DynamoRunStore {
   const tableName = options.tableName;
+  const injectedClient = options.client !== undefined;
   const client =
     options.client ??
     DynamoDBDocumentClient.from(new DynamoDBClient({ region: options.region }));
+  const openAttemptGuard = options.openAttemptGuard ?? true;
+  // Minimal injected clients may not support TransactWriteCommand. Production
+  // DynamoDB does, so the reservation and the terminal outcome transaction are
+  // always in force there.
+  let transactionSupported = true;
+  let reservationSupported = openAttemptGuard;
 
   function recordLabel(runId: string): string {
     return `dynamodb:${tableName}/${runId}`;
@@ -218,6 +268,7 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
 
       for (const item of page.Items ?? []) {
         if (!isRecord(item)) continue;
+        if (textOf(item, 'runId') === OPEN_ATTEMPT_RUN_ID) continue;
         if (textOf(item, 'runId') !== runId) continue;
         const messageHash = textOf(item, 'messageHash');
         if (messageHash !== null) return messageHash;
@@ -269,6 +320,9 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
           });
           continue;
         }
+
+        // The open-attempt reservation is table bookkeeping, not a run.
+        if (textOf(item, 'runId') === OPEN_ATTEMPT_RUN_ID) continue;
 
         const runId = textOf(item, 'runId') ?? '(unknown run)';
         const rawOutcome = item['outcome'];
@@ -357,6 +411,8 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
               ],
             );
           }
+          // The sentinel is not an attempt and must not reach the gate.
+          if (textOf(item, 'runId') === OPEN_ATTEMPT_RUN_ID) continue;
           items.push(item);
         }
 
@@ -375,21 +431,76 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
       item['messageHash'] = record.messageHash;
       item['runId'] = record.runId;
 
+      const writeWithoutReservation = async (): Promise<void> => {
+        try {
+          await client.send(
+            new PutCommand({
+              TableName: tableName,
+              Item: item,
+              // The attempt's own sort key: an existing attempt is never rewritten,
+              // while a different run for the same message stays writable.
+              ConditionExpression: 'attribute_not_exists(runId)',
+            }),
+          );
+        } catch (error) {
+          if (isConditionalCheckFailed(error)) {
+            throw new GateRefused(`the run record ${label} already exists`, [
+              describeError(error),
+              'the pre-click record is never rewritten; its outcome belongs in the outcome attribute',
+            ]);
+          }
+          throw new GateRefused(`could not write the run record ${label}`, [describeError(error)]);
+        }
+      };
+
+      if (!reservationSupported) {
+        await writeWithoutReservation();
+        return label;
+      }
+
+      // One transaction: the attempt and the per-message open slot either both
+      // land or neither does. This is the reservation that stops two concurrent
+      // submissions of one message from both reaching the create click.
       try {
         await client.send(
-          new PutCommand({
-            TableName: tableName,
-            Item: item,
-            // The attempt's own sort key: an existing attempt is never rewritten,
-            // while a different run for the same message stays writable.
-            ConditionExpression: 'attribute_not_exists(runId)',
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName: tableName,
+                  Item: item,
+                  ConditionExpression: 'attribute_not_exists(runId)',
+                },
+              },
+              {
+                Put: {
+                  TableName: tableName,
+                  Item: {
+                    messageHash: record.messageHash,
+                    runId: OPEN_ATTEMPT_RUN_ID,
+                  },
+                  ConditionExpression:
+                    'attribute_not_exists(messageHash) AND attribute_not_exists(runId)',
+                },
+              },
+            ],
           }),
         );
       } catch (error) {
-        if (isConditionalCheckFailed(error)) {
+        if (injectedClient && isUnsupportedTransaction(error)) {
+          // A minimal injected double cannot hold the reservation. Keep the
+          // legacy document behavior for it; production DynamoDB never takes
+          // this path because it supports transactions.
+          transactionSupported = false;
+          reservationSupported = false;
+          await writeWithoutReservation();
+          return label;
+        }
+        if (isConditionalCheckFailed(error) || isTransactionConditionalFailure(error)) {
           throw new GateRefused(`the run record ${label} already exists`, [
             describeError(error),
             'the pre-click record is never rewritten; its outcome belongs in the outcome attribute',
+            'the message already has an open attempt: the __open__ reservation is held until its outcome is created or not-created',
           ]);
         }
         throw new GateRefused(`could not write the run record ${label}`, [describeError(error)]);
@@ -398,7 +509,10 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
       return label;
     },
 
-    async writeOutcome(outcome: RunOutcomeRecord): Promise<string> {
+    async writeOutcome(
+      outcome: RunOutcomeRecord,
+      options: { sessionExpired?: boolean } = {},
+    ): Promise<string> {
       const label = outcomeLabel(outcome.runId);
       const messageHash = await findMessageHash(outcome.runId);
 
@@ -414,20 +528,80 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
       // design's outcome fields without duplicating the key.
       delete outcomeItem['runId'];
 
-      try {
+      const names: Record<string, string> = { '#outcome': 'outcome' };
+      const values: Record<string, unknown> = { ':outcome': outcomeItem };
+      let updateExpression = 'SET #outcome = :outcome';
+      if (options.sessionExpired === true) {
+        names['#sessionExpired'] = 'sessionExpired';
+        values[':sessionExpired'] = true;
+        updateExpression += ', #sessionExpired = :sessionExpired';
+      }
+
+      const terminal = outcome.status === 'created' || outcome.status === 'not-created';
+      const writeUpdate = async (): Promise<void> => {
         await client.send(
           new UpdateCommand({
             TableName: tableName,
             Key: { messageHash, runId: outcome.runId },
-            UpdateExpression: 'SET #outcome = :outcome',
+            UpdateExpression: updateExpression,
             // An orphan outcome cannot create a phantom item: the update is
             // conditional on the attempt's partition key already existing.
             ConditionExpression: 'attribute_exists(messageHash)',
-            ExpressionAttributeNames: { '#outcome': 'outcome' },
-            ExpressionAttributeValues: { ':outcome': outcomeItem },
+            ExpressionAttributeNames: names,
+            ExpressionAttributeValues: values,
           }),
         );
+      };
+
+      if (terminal && transactionSupported) {
+        // The outcome and the sentinel release are one failure domain: a
+        // terminal outcome without its release would leave the message blocked
+        // even though nothing is unresolved.
+        try {
+          await client.send(
+            new TransactWriteCommand({
+              TransactItems: [
+                {
+                  Update: {
+                    TableName: tableName,
+                    Key: { messageHash, runId: outcome.runId },
+                    UpdateExpression: updateExpression,
+                    ConditionExpression: 'attribute_exists(messageHash)',
+                    ExpressionAttributeNames: names,
+                    ExpressionAttributeValues: values,
+                  },
+                },
+                {
+                  Delete: {
+                    TableName: tableName,
+                    Key: { messageHash, runId: OPEN_ATTEMPT_RUN_ID },
+                  },
+                },
+              ],
+            }),
+          );
+        } catch (error) {
+          if (injectedClient && isUnsupportedTransaction(error)) {
+            transactionSupported = false;
+            await writeUpdate().catch((updateError: unknown) => {
+              throw new GateRefused(`could not write the run outcome ${label}`, [
+                describeError(updateError),
+              ]);
+            });
+            return label;
+          }
+          throw new GateRefused(`could not write the run outcome ${label}`, [describeError(error)]);
+        }
+        return label;
+      }
+
+      try {
+        // Unknown keeps the sentinel: the message stays blocked until a human
+        // resolves it, so the outcome is a single conditional update.
+        await writeUpdate();
       } catch (error) {
+        // A failed transaction/update writes neither the outcome nor the
+        // sentinel release, so the attempt stays open and fail-closed.
         throw new GateRefused(`could not write the run outcome ${label}`, [describeError(error)]);
       }
 

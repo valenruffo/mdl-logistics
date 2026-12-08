@@ -48,7 +48,7 @@ S8. **No scratch in the repository.** Test messages stay inside the test files.
 | W2 | Worker real journey + dry-run + outcome mapping | S2, S3, S4, S6, S7, S8 | worker | done — `8ad1bdb` |
 | W3 | Ingest form validation and approval hash | S5 | worker | done — `8ad1bdb` |
 | W4 | Real dry-run on AgentCore from Lambda, evidence in logs | S2, S3, S6 | inline | done — 30 s, summary reached, no click |
-| W5 | Real create with the operator's authorization | S2, S4 | inline | blocked on the operator's explicit approval |
+| W5 | Real create with the operator's authorization | S2, S4 | inline | blocked on the operator's explicit approval and the duplicate-window choice |
 
 ## Log
 
@@ -77,3 +77,34 @@ L5 (finding, fixed): a session expiry was first written as a fourth outcome
 status, which `loadRunRecords` would have refused forever. It now persists as
 `not-created` (the gate's vocabulary) with a top-level `sessionExpired: true`
 attribute, and the ingest retries it instead of blocking.
+
+L11 (real-table conformance, 25/25): the shared raw-document suite and the
+dedicated guard tests pass against `mdl-shipment-attempts` in `us-east-2`, with
+the table counted at 0 items before and after. The guard tests prove the
+attempt+sentinel transaction, terminal release in the same transaction, and
+`unknown` retention. A separate integration-harness fix was needed to represent
+an orphan outcome without an attempt, which the one-item-per-attempt table
+models as an outcome-only item; the harness now preserves an existing attempt
+on write and creates the orphan otherwise. The independent verifier's third
+pass found the three implementation gaps addressed and the post-click `unknown`
+fix intact. W5 is gated on the operator's explicit authorization and on choosing
+`MDL_DUPLICATE_WINDOW_HOURS` (0/24/48, default 0).
+
+L6 (independent verifier, blocking): the `sessionExpired()` check ran before
+`UnknownOutcomeError`, so a post-click failure followed by a login URL became
+`not-created` and invite a second create. Also, the ingest read-then-send and
+the worker's per-`runId` condition allowed two concurrent submissions of one
+message to reach the click. Fixes required before W5: `UnknownOutcomeError` is
+classified before any session check, the worker requires an approval hash, and
+an open-attempt sentinel per message is acquired in the same transaction as the
+attempt, released only by a terminal outcome (created/not-created) and kept on
+unknown, which is the atomic form of the gate's duplicate rule.
+
+L7 (decision): the sentinel lives in the same table as a `__open__` sort key
+under the message hash. `writeAttempt` becomes a transaction (attempt +
+sentinel, both conditional). `writeOutcome` deletes the sentinel for
+`created`/`not-created` and keeps it for `unknown`, which is what the gate
+already says in words. The console's human resolution goes through the same
+adapter, so resolving an unknown also releases the sentinel. The ingest's
+read-then-send stays as fast feedback only; the worker's transaction is the
+authority, because a read is not a reservation.

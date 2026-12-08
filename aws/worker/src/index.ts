@@ -8,14 +8,22 @@ type SQSRecord = { body: string };
 
 import { chromium, type Browser as PlaywrightBrowser, type Page } from 'playwright';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
-import { computeAnyApprovalHash } from '../../../src/cli/gates';
+import {
+  assertNoBlockingPriorAttempt,
+  computeAnyApprovalHash,
+  GateRefused,
+  type ExistingRun,
+} from '../../../src/cli/gates';
+import { dynamoRunStore } from '../../../src/cli/dynamoRunStore';
+import type { ApprovalRunRecord, RunOutcomeRecord } from '../../../src/cli/runRecord';
+import { CARRIER_NAME } from '../../../src/core/carrier';
+import type { AnyShipmentRequest } from '../../../src/core/types';
+import { approvalPayloadFromRequest, sucursalApprovalPayloadFromRequest } from '../../../src/executor/approval';
+import { SUCURSAL_CARRIER_NAME } from '../../../src/executor/envioNube';
 import { ExecutorError, PreClickAbortError, UnknownOutcomeError, detailsOf, messageOf } from '../../../src/executor/errors';
 import { requestFromForm } from '../../../src/ui/form';
 import { runCreate, runDryRun, type CreateRunResult, type DryRunResult } from '../../../src/executor/run';
-import type { AnyShipmentRequest } from '../../../src/core/types';
 
 // Environment
 const STORE_ORIGIN = process.env.MDL_STORE_ORIGIN;
@@ -26,7 +34,9 @@ const BROWSER_ID = process.env.MDL_BROWSER_ID || 'mdl_worker-M6VPsSrYYS';
 
 // Clients
 const s3 = new S3Client({ region: REGION });
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({ region: REGION }));
+// The store's open-attempt reservation is the authority that stops two
+// concurrent submissions of one message from both reaching the create click.
+const runStore = dynamoRunStore({ tableName: TABLE_NAME });
 
 interface ShipmentMessage {
   runId: string;
@@ -123,6 +133,10 @@ interface WorkerRunOptions {
     outcome: OutcomeDocument,
     options?: OutcomeWriteOptions,
   ) => Promise<void>;
+  /** Prior records for the duplicate gate; defaults to the run store. */
+  loadRecords?: () => Promise<ExistingRun[]>;
+  /** The configured duplicate window; defaults to `MDL_DUPLICATE_WINDOW_HOURS`. */
+  windowHours?: 0 | 24 | 48;
   now?: () => number;
 }
 
@@ -185,15 +199,25 @@ function prepareShipment(message: ShipmentMessage): PreparedShipment {
 
   const request = built.value;
   const approvalHash = computeAnyApprovalHash(request);
-  if (message.approvalHash !== undefined && message.approvalHash !== null) {
-    const supplied = String(message.approvalHash).trim().toLowerCase();
-    if (supplied !== approvalHash) {
-      throw new ExecutorError('refusing to run: the message approval hash does not match the form payload', [
-        `message approvalHash: ${supplied}`,
-        `computed approval hash: ${approvalHash}`,
-        'the form may have been edited after approval; nothing was opened and no shipment was created',
-      ]);
-    }
+  if (
+    message.approvalHash === undefined ||
+    message.approvalHash === null ||
+    String(message.approvalHash).trim() === ''
+  ) {
+    throw new ExecutorError('refusing to run: the message approval hash is required', [
+      'the message carries no approval hash',
+      'only the ingest may enqueue a shipment, and it computes the hash from the approved form',
+      'nothing was opened and no shipment was created',
+    ]);
+  }
+
+  const supplied = String(message.approvalHash).trim().toLowerCase();
+  if (supplied !== approvalHash) {
+    throw new ExecutorError('refusing to run: the message approval hash does not match the form payload', [
+      `message approvalHash: ${supplied}`,
+      `computed approval hash: ${approvalHash}`,
+      'the form may have been edited after approval; nothing was opened and no shipment was created',
+    ]);
   }
 
   return { request, approvalHash };
@@ -209,68 +233,94 @@ async function loadSession(): Promise<{ cookies: SessionCookie[]; origins: unkno
   return JSON.parse(body);
 }
 
-function isConditionalCheckFailed(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as { name?: unknown }).name === 'ConditionalCheckFailedException'
+/**
+ * Reads `MDL_DUPLICATE_WINDOW_HOURS`. Missing/empty means the operator's
+ * default (`0`, duplicate rule disabled); only 0, 24 and 48 are accepted.
+ * Anything else is a configuration error and must be loud, never guessed.
+ */
+function readDuplicateWindowHours(
+  raw: string | undefined = process.env.MDL_DUPLICATE_WINDOW_HOURS,
+): 0 | 24 | 48 {
+  if (raw === undefined || raw.trim() === '') return 0;
+  const text = raw.trim();
+  if (text === '0' || text === '24' || text === '48') return Number(text) as 0 | 24 | 48;
+  throw new Error(
+    `MDL_DUPLICATE_WINDOW_HOURS must be one of 0, 24, 48 (received ${JSON.stringify(raw)})`,
   );
+}
+
+/**
+ * True when the attempt transaction lost a duplicate/in-flight reservation.
+ * Such a run must be consumed: retrying it after the winner finishes would
+ * reach the create click for the same message.
+ */
+function isDuplicateReservation(error: unknown): boolean {
+  return error instanceof GateRefused && /already exists$/.test(error.message);
+}
+
+/**
+ * True when the execution-time duplicate gate refused the run. This is a
+ * deliberate no-click decision, so the message is consumed, not retried.
+ */
+function isDuplicateWindowRefusal(error: unknown): boolean {
+  return error instanceof GateRefused && error.message.startsWith('refused:');
+}
+
+/** The approved request in the store's canonical payload shape. */
+function approvedPayload(request: AnyShipmentRequest): ApprovalRunRecord['payload'] {
+  return request.modality === 'sucursal'
+    ? sucursalApprovalPayloadFromRequest(request, SUCURSAL_CARRIER_NAME)
+    : approvalPayloadFromRequest(request, CARRIER_NAME);
 }
 
 /** The pre-click record. It is written once, before the panel is touched. */
 async function writeAttempt(message: ShipmentMessage, prepared: PreparedShipment): Promise<void> {
-  try {
-    await ddb.send(new PutCommand({
-      TableName: TABLE_NAME,
-      Item: {
-        messageHash: message.messageHash,
-        runId: message.runId,
-        recordedAt: new Date().toISOString(),
-        approvalHash: prepared.approvalHash,
-        status: 'attempted-unresolved',
-        payload: message.form,
-        note: 'AWS Lambda worker',
-      },
-      ConditionExpression: 'attribute_not_exists(runId)',
-    }));
-  } catch (error) {
-    if (isConditionalCheckFailed(error)) {
-      throw new Error(`the run record ${message.runId} already exists; refusing to rewrite it`);
-    }
-    throw error;
-  }
+  const record: ApprovalRunRecord = {
+    runId: message.runId,
+    recordedAt: new Date().toISOString(),
+    messageFile: '(aws worker)',
+    messageHash: message.messageHash,
+    approvalHash: prepared.approvalHash,
+    // The canonical approved payload, not the raw form JSON: the gate reads
+    // the same shape the executor compares against the panel.
+    payload: approvedPayload(prepared.request),
+    status: 'attempted-unresolved',
+    note: 'AWS Lambda worker',
+  };
+  await runStore.writeAttempt(record);
+}
+
+function outcomeRecord(message: ShipmentMessage, outcome: OutcomeDocument): RunOutcomeRecord {
+  return {
+    runId: message.runId,
+    finishedAt: outcome.finishedAt,
+    status: outcome.status,
+    shipmentId: outcome.shipmentId,
+    costShown: outcome.costShown ?? { summaryModality: null, detailShipmentData: null },
+    buyButtonVisible: outcome.buyButtonVisible ?? false,
+    buyCardText: outcome.buyCardText ?? null,
+    reconciliation: outcome.reconciliation ?? null,
+    reportPath: outcome.reportPath,
+    recordedBy: 'executor',
+    reason: outcome.reason ?? null,
+    durationMs: outcome.durationMs,
+  };
 }
 
 /**
- * The outcome is a separate map on the same item: the pre-click record keeps
- * its `attempted-unresolved` status and the outcome is written only once the
- * journey has a result. A session expiry also marks the attempt with a
- * top-level `sessionExpired` attribute; it is deliberately not an outcome
- * status, because the gate accepts only created/unknown/not-created.
+ * Writes the outcome through the run store. A session expiry also marks the
+ * attempt with a top-level `sessionExpired` attribute; it is deliberately not
+ * an outcome status, because the gate accepts only
+ * created/unknown/not-created.
  */
 async function writeOutcome(
   message: ShipmentMessage,
   outcome: OutcomeDocument,
   options: OutcomeWriteOptions = {},
 ): Promise<void> {
-  const names: Record<string, string> = { '#outcome': 'outcome' };
-  const values: Record<string, unknown> = { ':outcome': JSON.parse(JSON.stringify(outcome)) };
-  let updateExpression = 'SET #outcome = :outcome';
-
-  if (options.sessionExpired === true) {
-    names['#sessionExpired'] = 'sessionExpired';
-    values[':sessionExpired'] = true;
-    updateExpression += ', #sessionExpired = :sessionExpired';
-  }
-
-  await ddb.send(new UpdateCommand({
-    TableName: TABLE_NAME,
-    Key: { messageHash: message.messageHash, runId: message.runId },
-    UpdateExpression: updateExpression,
-    ConditionExpression: 'attribute_exists(messageHash)',
-    ExpressionAttributeNames: names,
-    ExpressionAttributeValues: values,
-  }));
+  await runStore.writeOutcome(outcomeRecord(message, outcome), {
+    sessionExpired: options.sessionExpired === true,
+  });
 }
 
 function cardText(cards: readonly { title: string; present: boolean; text: string | null }[], title: string): string | null {
@@ -507,16 +557,6 @@ async function executePreparedJourney(
     const finishedAt = new Date(now()).toISOString();
     const durationMs = now() - startedAtMs;
 
-    if (sessionExpired(error, page)) {
-      logger.error(`Session expired during the journey (run ${message.runId})`);
-      return {
-        kind: 'session-expired',
-        mode: 'create',
-        outcome: sessionExpiredOutcome(finishedAt, durationMs),
-        error,
-      };
-    }
-
     if (error instanceof PreClickAbortError) {
       logger.error(`Pre-click abort at ${error.stage} (run ${message.runId}): ${messageOf(error)}`);
       return {
@@ -606,6 +646,15 @@ async function processPreparedMessage(
 ): Promise<JourneyResult> {
   const mode = options.mode ?? modeFromEnv();
   if (mode === 'create') {
+    // The open sentinel is a concurrency mutex, not the duplicate rule. Apply
+    // the configured window against the durable records before writing the
+    // attempt and before the journey can click. A refusal is consumed by the
+    // handler; no attempt is written and no click happens.
+    const windowHours = options.windowHours ?? readDuplicateWindowHours();
+    const loadRecords = options.loadRecords ?? (() => runStore.loadAll());
+    const records = await loadRecords();
+    assertNoBlockingPriorAttempt(records, message.messageHash, windowHours);
+
     const writeAttemptFn = options.writeAttempt ?? writeAttempt;
     await writeAttemptFn(message, prepared);
   }
@@ -659,6 +708,18 @@ async function handler(event: SQSEvent): Promise<void> {
         return result;
       });
     } catch (error) {
+      if (isDuplicateWindowRefusal(error)) {
+        // The execution-time duplicate gate refused before the attempt or the
+        // click. Retrying would only repeat the refusal.
+        console.error(`Run ${message.runId} was refused by the duplicate gate; consuming without retry`);
+        continue;
+      }
+      if (isDuplicateReservation(error)) {
+        // Another submission owns the open-attempt reservation. Retrying this
+        // message after that run finishes could click a second shipment.
+        console.error(`Run ${message.runId} was already reserved; consuming without retry`);
+        continue;
+      }
       // Only failures before an outcome could exist reach here (session/browser
       // setup or the attempt write). They are safe to retry.
       console.error('Shipment failed before an outcome was written:', error);
@@ -677,4 +738,7 @@ exports.runPreparedMessage = runPreparedMessage;
 exports.processPreparedMessage = processPreparedMessage;
 exports.processMessage = processMessage;
 exports.withAgentCorePage = withAgentCorePage;
+exports.isDuplicateReservation = isDuplicateReservation;
+exports.isDuplicateWindowRefusal = isDuplicateWindowRefusal;
+exports.readDuplicateWindowHours = readDuplicateWindowHours;
 exports.handler = handler;

@@ -8,10 +8,13 @@
  *
  * The test harness itself never scans: cleanup uses the exact keys it wrote.
  * The only Scan is the one the adapter's `loadAll` performs as the behavior
- * under conformance.
+ * under conformance, and it is scoped to this run's message hash. The guard
+ * tests use their own unique message hashes so they cannot collide with each
+ * other or with the shared raw-document conformance.
  */
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import test from 'node:test';
 
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
@@ -20,10 +23,11 @@ import {
   GetCommand,
   PutCommand,
   ScanCommand,
-  UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 
-import { dynamoRunStore } from '../../src/cli/dynamoRunStore';
+import { dynamoRunStore, OPEN_ATTEMPT_RUN_ID } from '../../src/cli/dynamoRunStore';
+import { GateRefused } from '../../src/cli/gates';
+import type { ApprovalRunRecord, RunOutcomeRecord } from '../../src/cli/runRecord';
 import type { RunStore } from '../../src/cli/runStore';
 import {
   runStoreConformance,
@@ -63,6 +67,39 @@ function canonical(value: unknown): string {
   return JSON.stringify(sortValue(value));
 }
 
+function keyOf(messageHashValue: unknown, runId: unknown): string {
+  return JSON.stringify([messageHashValue, runId]);
+}
+
+function attempt(messageHashValue: string, runId: string): ApprovalRunRecord {
+  return {
+    runId,
+    recordedAt: '2026-01-01T00:00:00.000Z',
+    messageFile: 'message.txt',
+    messageHash: messageHashValue,
+    approvalHash: 'b'.repeat(64),
+    payload: { fixture: true } as unknown as ApprovalRunRecord['payload'],
+    confirmation: { expected: '1901 crear', typed: '1901 crear' },
+    status: 'attempted-unresolved',
+    note: 'written before the create click',
+  };
+}
+
+function outcome(runId: string): RunOutcomeRecord {
+  return {
+    runId,
+    finishedAt: '2026-01-01T00:05:00.000Z',
+    status: 'created',
+    shipmentId: '#EM1053',
+    costShown: { summaryModality: 'Andreani — $ 8.500', detailShipmentData: 'Costo $ 8.500' },
+    buyButtonVisible: true,
+    buyCardText: 'tracking appears after printing',
+    reconciliation: null,
+    reportPath: 'artifacts/executor-1/create-run.json',
+    recordedBy: 'executor',
+  };
+}
+
 function parseLabel(label: string): { runId: string; outcome: boolean } {
   const prefix = `dynamodb:${EXPECTED_TABLE}/`;
   assert.ok(label.startsWith(prefix), `unexpected label: ${label}`);
@@ -75,10 +112,10 @@ function parseLabel(label: string): { runId: string; outcome: boolean } {
 
 /**
  * The adapter's Scan is the behavior under conformance, but a shared table may
- * hold other runs' items. Scope every scan to this run's messageHash so a
+ * hold other runs' items. Scope every scan to the given message hash so a
  * leftover fixture from another run can neither be decoded nor printed here.
  */
-function scopedClient(): DynamoDBDocumentClient {
+function scopedClient(scopedMessageHash: string): DynamoDBDocumentClient {
   return {
     async send(command: unknown): Promise<unknown> {
       if (!(command instanceof ScanCommand)) return client.send(command as never);
@@ -95,7 +132,7 @@ function scopedClient(): DynamoDBDocumentClient {
           FilterExpression: filters.join(' AND '),
           ExpressionAttributeValues: {
             ...(input.ExpressionAttributeValues ?? {}),
-            ':__integrationMessageHash': messageHash,
+            ':__integrationMessageHash': scopedMessageHash,
           },
         }),
       );
@@ -103,46 +140,112 @@ function scopedClient(): DynamoDBDocumentClient {
   } as unknown as DynamoDBDocumentClient;
 }
 
-async function integrationHarness(): Promise<RunStoreConformanceHarness> {
+/** Reads one exact key; it never scans or prints another item. */
+async function rawItem(
+  scopedMessageHash: string,
+  runId: string,
+): Promise<Record<string, unknown> | undefined> {
+  const result = await client.send(
+    new GetCommand({
+      TableName: EXPECTED_TABLE,
+      Key: { messageHash: scopedMessageHash, runId },
+      ConsistentRead: true,
+    }),
+  );
+  return result.Item as Record<string, unknown> | undefined;
+}
+
+interface Harness {
+  harness: RunStoreConformanceHarness;
+  store: RunStore;
+  messageHash: string;
+}
+
+function buildHarness(scopedMessageHash: string, openAttemptGuard: boolean): Harness {
   const inner = dynamoRunStore({
     tableName: EXPECTED_TABLE,
     region,
-    client: scopedClient(),
+    client: scopedClient(scopedMessageHash),
+    openAttemptGuard,
   });
   const keys = new Map<string, { messageHash: string; runId: string }>();
+  const logicalMessageHashes = new Map<string, string>();
 
   function track(runId: string): void {
-    keys.set(`${messageHash}\u0000${runId}`, { messageHash, runId });
+    // Cleanup is always by the scoped key this harness wrote, even when a raw
+    // fixture's contents carried a different messageHash.
+    keys.set(keyOf(scopedMessageHash, runId), { messageHash: scopedMessageHash, runId });
+  }
+
+  function logicalRunId(runId: string): string {
+    return runId.startsWith(namespace) ? runId.slice(namespace.length) : runId;
+  }
+
+  function mapDocument(
+    document: Record<string, unknown> | null,
+    namespacedRunId: string,
+  ): Record<string, unknown> | null {
+    if (document === null) return null;
+    const mapped = { ...document };
+    if (typeof mapped['runId'] === 'string') {
+      mapped['runId'] = logicalRunId(mapped['runId']);
+    }
+    const logicalMessageHash = logicalMessageHashes.get(namespacedRunId);
+    if (logicalMessageHash !== undefined && mapped['messageHash'] === scopedMessageHash) {
+      mapped['messageHash'] = logicalMessageHash;
+    }
+    return mapped;
   }
 
   const store: RunStore = {
     async loadAll() {
       const records = await inner.loadAll();
       return records
-        .filter((record) => record.messageHash === messageHash)
+        .filter((record) => record.messageHash === scopedMessageHash)
         .map((record) => ({
           ...record,
-          runId: record.runId.startsWith(namespace)
-            ? record.runId.slice(namespace.length)
-            : record.runId,
+          runId: logicalRunId(record.runId),
+        }));
+    },
+    async listDocuments() {
+      const documents = await inner.listDocuments();
+      return documents
+        .filter((document) => {
+          const attemptHash = document.attempt?.['messageHash'];
+          const outcomeHash = document.outcome?.['messageHash'];
+          return (
+            attemptHash === scopedMessageHash ||
+            outcomeHash === scopedMessageHash ||
+            // Raw fixtures may have overwritten messageHash; their namespaced
+            // runId still proves they belong to this harness.
+            document.runId.startsWith(namespace)
+          );
+        })
+        .map((document) => ({
+          ...document,
+          runId: logicalRunId(document.runId),
+          attempt: mapDocument(document.attempt, document.runId),
+          outcome: mapDocument(document.outcome, document.runId),
         }));
     },
     async writeAttempt(record) {
       const runId = `${namespace}${record.runId}`;
       track(runId);
-      return inner.writeAttempt({ ...record, runId, messageHash });
+      logicalMessageHashes.set(runId, record.messageHash);
+      if (openAttemptGuard) track(OPEN_ATTEMPT_RUN_ID);
+      return inner.writeAttempt({ ...record, runId, messageHash: scopedMessageHash });
     },
-    async writeOutcome(outcome) {
-      const runId = `${namespace}${outcome.runId}`;
+    async writeOutcome(outcomeRecord) {
+      const runId = `${namespace}${outcomeRecord.runId}`;
       track(runId);
-      return inner.writeOutcome({ ...outcome, runId });
+      return inner.writeOutcome({ ...outcomeRecord, runId });
     },
     describe(runId) {
       return inner.describe(`${namespace}${runId}`);
     },
   };
 
-  return {
+  const harness: RunStoreConformanceHarness = {
     store,
     async writeRawAttempt(runId, contents) {
       const namespaced = `${namespace}${runId}`;
@@ -152,10 +255,10 @@ async function integrationHarness(): Promise<RunStoreConformanceHarness> {
       try {
         const parsed: unknown = JSON.parse(contents);
         item = isRecord(parsed)
-          ? { ...parsed, messageHash, runId: namespaced }
-          : { messageHash, runId: namespaced, rawDocument: contents };
+          ? { ...parsed, messageHash: scopedMessageHash, runId: namespaced }
+          : { messageHash: scopedMessageHash, runId: namespaced, rawDocument: contents };
       } catch {
-        item = { messageHash, runId: namespaced, rawDocument: contents };
+        item = { messageHash: scopedMessageHash, runId: namespaced, rawDocument: contents };
       }
 
       await client.send(new PutCommand({ TableName: EXPECTED_TABLE, Item: item }));
@@ -171,27 +274,30 @@ async function integrationHarness(): Promise<RunStoreConformanceHarness> {
         outcome = contents;
       }
 
-      await client.send(
-        new UpdateCommand({
+      // The file backend represents an orphan outcome as a `.outcome.json`
+      // with no attempt next to it. Mirror that here: preserve an existing
+      // attempt item when there is one, otherwise write an outcome-only item.
+      const existing = await client.send(
+        new GetCommand({
           TableName: EXPECTED_TABLE,
-          Key: { messageHash, runId: namespaced },
-          UpdateExpression: 'SET #outcome = :outcome',
-          ConditionExpression: 'attribute_exists(messageHash)',
-          ExpressionAttributeNames: { '#outcome': 'outcome' },
-          ExpressionAttributeValues: { ':outcome': outcome },
+          Key: { messageHash: scopedMessageHash, runId: namespaced },
+          ConsistentRead: true,
+        }),
+      );
+      const item = existing.Item;
+      await client.send(
+        new PutCommand({
+          TableName: EXPECTED_TABLE,
+          Item:
+            item === undefined
+              ? { messageHash: scopedMessageHash, runId: namespaced, outcome }
+              : { ...item, outcome },
         }),
       );
     },
     async readRaw(label) {
       const parsed = parseLabel(label);
-      const result = await client.send(
-        new GetCommand({
-          TableName: EXPECTED_TABLE,
-          Key: { messageHash, runId: parsed.runId },
-          ConsistentRead: true,
-        }),
-      );
-      const item = result.Item;
+      const item = await rawItem(scopedMessageHash, parsed.runId);
       if (item === undefined) return '';
       if (parsed.outcome) return canonical(item['outcome'] ?? null);
       const { outcome: _outcome, ...attemptOnly } = item;
@@ -205,6 +311,10 @@ async function integrationHarness(): Promise<RunStoreConformanceHarness> {
       };
     },
     async dispose() {
+      // Exact keys only: no scans, no wildcards, no other run's items. The
+      // guard's sentinel is tracked even if the test failed before it could
+      // observe the write, so it cannot leak into the next run.
+      if (openAttemptGuard) track(OPEN_ATTEMPT_RUN_ID);
       for (const key of keys.values()) {
         await client.send(
           new DeleteCommand({ TableName: EXPECTED_TABLE, Key: key }),
@@ -213,6 +323,93 @@ async function integrationHarness(): Promise<RunStoreConformanceHarness> {
       keys.clear();
     },
   };
+
+  return { harness, store, messageHash: scopedMessageHash };
 }
 
-runStoreConformance('dynamodb run store (integration)', integrationHarness);
+function guardMessageHash(label: string): string {
+  return createHash('sha256')
+    .update(`mdl-logistics integration guard ${namespace}${label}`)
+    .digest('hex');
+}
+
+async function withGuardHarness(
+  label: string,
+  run: (harness: Harness) => Promise<void>,
+): Promise<void> {
+  const harness = buildHarness(guardMessageHash(label), true);
+  try {
+    await run(harness);
+  } finally {
+    // Includes the __open__ sentinel tracked by writeAttempt, whether the
+    // outcome released it or the test failed before it could.
+    await harness.harness.dispose();
+  }
+}
+
+// Shared raw-document conformance: no open-attempt reservation, exactly the
+// document semantics the file backend and the console rely on.
+runStoreConformance('dynamodb run store (integration)', () =>
+  Promise.resolve(buildHarness(messageHash, false).harness),
+);
+
+test('guard: attempt and sentinel are written atomically', async () => {
+  await withGuardHarness('atomic', async (harness) => {
+    await harness.store.writeAttempt(attempt(harness.messageHash, 'run-atomic'));
+
+    const attemptItem = await rawItem(harness.messageHash, `${namespace}run-atomic`);
+    const sentinel = await rawItem(harness.messageHash, OPEN_ATTEMPT_RUN_ID);
+    assert.ok(attemptItem, 'the attempt item exists');
+    assert.ok(sentinel, 'the open sentinel exists');
+    assert.equal(sentinel['messageHash'], harness.messageHash);
+    assert.equal(sentinel['runId'], OPEN_ATTEMPT_RUN_ID);
+
+    const records = await harness.store.loadAll();
+    assert.deepEqual(records.map((record) => record.runId), ['run-atomic']);
+
+    await assert.rejects(
+      () => harness.store.writeAttempt(attempt(harness.messageHash, 'run-other')),
+      (error: unknown) => error instanceof GateRefused,
+    );
+    assert.equal(
+      await rawItem(harness.messageHash, `${namespace}run-other`),
+      undefined,
+      'the losing concurrent attempt is not written',
+    );
+  });
+});
+
+test('guard: terminal outcomes release the sentinel in one transaction', async () => {
+  for (const status of ['created', 'not-created'] as const) {
+    await withGuardHarness(`terminal-${status}`, async (harness) => {
+      await harness.store.writeAttempt(attempt(harness.messageHash, 'run-terminal'));
+      assert.ok(await rawItem(harness.messageHash, OPEN_ATTEMPT_RUN_ID));
+
+      await harness.store.writeOutcome({
+        ...outcome('run-terminal'),
+        status,
+        shipmentId: status === 'created' ? '#EM1053' : null,
+      });
+
+      assert.equal(
+        await rawItem(harness.messageHash, OPEN_ATTEMPT_RUN_ID),
+        undefined,
+        `${status} must release the open slot`,
+      );
+    });
+  }
+});
+
+test('guard: an unknown outcome keeps the sentinel', async () => {
+  await withGuardHarness('unknown', async (harness) => {
+    await harness.store.writeAttempt(attempt(harness.messageHash, 'run-unknown'));
+    await harness.store.writeOutcome({
+      ...outcome('run-unknown'),
+      status: 'unknown',
+      shipmentId: null,
+    });
+
+    const sentinel = await rawItem(harness.messageHash, OPEN_ATTEMPT_RUN_ID);
+    assert.ok(sentinel, 'unknown stays blocked until a human resolves it');
+  });
+});

@@ -1,0 +1,425 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { SendMessageCommand } from "@aws-sdk/client-sqs";
+
+import {
+  computeAnyApprovalHash,
+  messageFingerprint,
+  type ExistingRun,
+} from "../../../src/cli/gates";
+import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
+import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
+import { requestFromForm, type FormValues } from "../../../src/ui/form";
+import { createApi, type AwsSender } from "./api";
+
+const RUN_ID = "2026-02-01T00-00-00-000Z-test";
+const MESSAGE = "Pedido de prueba para encolar";
+const BUCKET = "mdl-session-test";
+const SESSION_KEY = "storage-state.json";
+
+const FORM: FormValues = {
+  modalidad: "domicilio",
+  zipCode: "1901",
+  province: "Buenos Aires",
+  city: "La Plata",
+  neighborhood: "Centro",
+  address: "Calle 1",
+  number: "123",
+  complement: "",
+  name: "Ana",
+  lastName: "Pérez",
+  height: "10",
+  width: "20",
+  depth: "30",
+  weight: "500",
+  declaredValue: "",
+};
+
+function existingRun(overrides: Partial<ExistingRun> = {}): ExistingRun {
+  return {
+    runId: RUN_ID,
+    recordedAt: "2026-02-01T00:00:00.000Z",
+    messageHash: messageFingerprint(MESSAGE),
+    approvalHash: "b".repeat(64),
+    confirmationToken: "",
+    outcome: null,
+    ...overrides,
+  };
+}
+
+interface StoreHarness {
+  store: RunStore;
+  records: ExistingRun[];
+  documents: RunRecordDocument[];
+  outcomes: RunOutcomeRecord[];
+  attempts: number;
+}
+
+function storeHarness(
+  configure: (harness: StoreHarness) => void = () => {},
+): StoreHarness {
+  const harness = {
+    records: [] as ExistingRun[],
+    documents: [] as RunRecordDocument[],
+    outcomes: [] as RunOutcomeRecord[],
+    attempts: 0,
+  } as StoreHarness;
+
+  harness.store = {
+    loadAll: async () => harness.records.map((record) => ({ ...record })),
+    writeAttempt: async () => {
+      harness.attempts += 1;
+      return `fake:${RUN_ID}`;
+    },
+    writeOutcome: async (outcome) => {
+      harness.outcomes.push(outcome);
+      const target = harness.records.find((record) => record.runId === outcome.runId);
+      if (target !== undefined) {
+        target.outcome = {
+          status: outcome.status,
+          finishedAt: outcome.finishedAt,
+          shipmentId: outcome.shipmentId,
+        };
+      }
+      return `fake:${outcome.runId} (outcome)`;
+    },
+    describe: (runId) => ({
+      record: `fake:${runId}`,
+      outcome: `fake:${runId} (outcome)`,
+    }),
+    listDocuments: async () => harness.documents,
+  };
+
+  configure(harness);
+  return harness;
+}
+
+function jsonRequest(path: string, method: string, body: unknown): Request {
+  return new Request(`http://dashboard.local${path}`, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+function appWith(
+  harness: StoreHarness,
+  sqs: AwsSender = { send: async () => ({}) },
+  s3: AwsSender = { send: async () => ({}) },
+) {
+  return createApi({
+    runStore: harness.store,
+    sqs,
+    s3,
+    queueUrl: "https://sqs.us-east-2.amazonaws.com/123456789012/mdl-shipments",
+    sessionBucket: BUCKET,
+    sessionKey: SESSION_KEY,
+    now: () => Date.parse("2026-02-01T00:00:00.000Z"),
+    createRunId: () => RUN_ID,
+  });
+}
+
+async function enqueue(app: ReturnType<typeof createApi>) {
+  return app.request(
+    jsonRequest("/api/shipments", "POST", {
+      message: MESSAGE,
+      form: FORM,
+      modality: "domicilio",
+    }),
+  );
+}
+
+// ------------------------------------------------------------------- enqueue
+
+test("enqueue validates the form, hashes with the shared logic, and sends SQS", async () => {
+  const harness = storeHarness();
+  const sent: unknown[] = [];
+  const sqs: AwsSender = {
+    send: async (command) => {
+      sent.push(command);
+      return {};
+    },
+  };
+  const app = appWith(harness, sqs);
+
+  const response = await enqueue(app);
+  assert.equal(response.status, 202);
+  const body = (await response.json()) as { status: string; state: string; runId: string };
+  assert.deepEqual(body, { status: "enqueued", state: "enqueued", runId: RUN_ID });
+
+  assert.equal(harness.attempts, 0, "the API must not write the pre-click attempt");
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0] instanceof SendMessageCommand);
+
+  const built = requestFromForm(FORM);
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+
+  const input = (sent[0] as SendMessageCommand).input;
+  assert.equal(
+    input.QueueUrl,
+    "https://sqs.us-east-2.amazonaws.com/123456789012/mdl-shipments",
+  );
+  const queued = JSON.parse(String(input.MessageBody)) as Record<string, unknown>;
+  assert.equal(queued["runId"], RUN_ID);
+  assert.equal(queued["messageHash"], messageFingerprint(MESSAGE));
+  assert.equal(queued["approvalHash"], computeAnyApprovalHash(built.value));
+  assert.equal(queued["modality"], "domicilio");
+  assert.deepEqual(queued["form"], { ...FORM, modalidad: "domicilio" });
+});
+
+test("enqueue rejects an invalid form with the form's field errors", async () => {
+  const harness = storeHarness();
+  let sends = 0;
+  const app = appWith(harness, {
+    send: async () => {
+      sends += 1;
+      return {};
+    },
+  });
+
+  const response = await app.request(
+    jsonRequest("/api/shipments", "POST", {
+      message: MESSAGE,
+      form: { ...FORM, province: "", city: "" },
+      modality: "domicilio",
+    }),
+  );
+  assert.equal(response.status, 400);
+  const body = (await response.json()) as {
+    status: string;
+    errors: { field: string; message: string }[];
+  };
+  assert.equal(body.status, "invalid-form");
+  assert.ok(body.errors.some((issue) => issue.field === "province"));
+  assert.ok(body.errors.some((issue) => issue.field === "city"));
+  assert.equal(sends, 0);
+  assert.equal(harness.attempts, 0);
+});
+
+test("an unresolved run for the same message is a 409 and is not enqueued", async () => {
+  const harness = storeHarness((current) => {
+    current.records.push(existingRun());
+  });
+  let sends = 0;
+  const app = appWith(harness, {
+    send: async () => {
+      sends += 1;
+      return {};
+    },
+  });
+
+  const response = await enqueue(app);
+  assert.equal(response.status, 409);
+  const body = (await response.json()) as { status: string; reason: string };
+  assert.equal(body.status, "refused");
+  assert.match(body.reason, /unresolved/);
+  assert.equal(sends, 0);
+  assert.equal(harness.attempts, 0);
+});
+
+// --------------------------------------------------------------------- runs
+
+test("runs returns only the safe row projection and counts", async () => {
+  const harness = storeHarness((current) => {
+    current.documents.push({
+      runId: RUN_ID,
+      attempt: {
+        runId: RUN_ID,
+        recordedAt: "2026-02-01T00:00:00.000Z",
+        messageHash: "a".repeat(64),
+        approvalHash: "b".repeat(64),
+        status: "attempted-unresolved",
+        payload: {
+          customer: { name: "NOMBRE SECRETO", lastName: "APELLIDO SECRETO" },
+          address: { address: "CALLE SECRETA 123", city: "CIUDAD SECRETA" },
+        },
+      },
+      outcome: {
+        runId: RUN_ID,
+        status: "created",
+        finishedAt: "2026-02-01T00:00:05.000Z",
+        shipmentId: "#EM1053",
+        durationMs: 1250,
+        costShown: {
+          summaryModality: "Andreani — $ 8.500",
+          detailShipmentData: "Costo $ 8.500",
+        },
+      },
+      problems: [],
+    });
+  });
+  const app = appWith(harness);
+
+  const response = await app.request("http://dashboard.local/api/runs");
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as {
+    rows: Record<string, unknown>[];
+    counts: Record<string, number>;
+  };
+  assert.deepEqual(body.counts, {
+    total: 1,
+    unresolved: 0,
+    created: 1,
+    unknown: 0,
+    notCreated: 0,
+  });
+
+  const row = body.rows[0];
+  assert.ok(row);
+  assert.deepEqual(Object.keys(row).sort(), [
+    "durationMs",
+    "problems",
+    "quote",
+    "recordedAt",
+    "runId",
+    "shipmentId",
+    "state",
+    "unresolved",
+  ]);
+  assert.equal(row["shipmentId"], "#EM1053");
+  assert.equal(row["durationMs"], 1250);
+  assert.equal(row["quote"], "Costo $ 8.500");
+  assert.equal(row["unresolved"], false);
+
+  const serialized = JSON.stringify(body);
+  assert.equal(serialized.includes("payload"), false);
+  assert.equal(serialized.includes("NOMBRE SECRETO"), false);
+  assert.equal(serialized.includes("APELLIDO SECRETO"), false);
+  assert.equal(serialized.includes("CALLE SECRETA"), false);
+  assert.equal(serialized.includes("CIUDAD SECRETA"), false);
+});
+
+// ------------------------------------------------------------------ resolve
+
+test("resolve writes a human outcome and refuses a second resolution", async () => {
+  const harness = storeHarness((current) => {
+    current.records.push(existingRun());
+  });
+  const app = appWith(harness);
+
+  const invalid = await app.request(
+    jsonRequest("/api/runs/resolve", "POST", { runId: RUN_ID, status: "created" }),
+  );
+  assert.equal(invalid.status, 400);
+  assert.equal(harness.outcomes.length, 0);
+
+  const response = await app.request(
+    jsonRequest("/api/runs/resolve", "POST", {
+      runId: RUN_ID,
+      status: "created",
+      shipmentId: "  #EM42  ",
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(harness.outcomes.length, 1);
+  const written = harness.outcomes[0];
+  assert.ok(written);
+  assert.equal(written.runId, RUN_ID);
+  assert.equal(written.status, "created");
+  assert.equal(written.shipmentId, "#EM42");
+  assert.equal(written.recordedBy, "human");
+
+  const second = await app.request(
+    jsonRequest("/api/runs/resolve", "POST", { runId: RUN_ID, status: "not-created" }),
+  );
+  assert.equal(second.status, 409);
+  const body = (await second.json()) as { status: string; reason: string };
+  assert.equal(body.status, "already-resolved");
+  assert.match(body.reason, /already resolved/);
+  assert.equal(harness.outcomes.length, 1, "the first human outcome is never rewritten");
+});
+
+// ------------------------------------------------------------------ session
+
+test("session GET returns only the admn_session expiry and location", async () => {
+  const storageState = {
+    cookies: [
+      {
+        name: "admn_session",
+        value: "SECRET_SESSION_VALUE",
+        domain: "example.test",
+        expires: 1_893_456_000,
+      },
+      { name: "other", value: "OTHER_SECRET_VALUE", expires: 1_893_456_001 },
+    ],
+    origins: [{ origin: "https://example.test", localStorage: [{ value: "ORIGIN_SECRET" }] }],
+  };
+
+  let commandSeen: unknown;
+  const s3: AwsSender = {
+    send: async (command) => {
+      commandSeen = command;
+      return {
+        Body: {
+          transformToString: async () => JSON.stringify(storageState),
+        },
+      };
+    },
+  };
+  const app = appWith(storeHarness(), { send: async () => ({}) }, s3);
+
+  const response = await app.request("http://dashboard.local/api/session");
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as Record<string, unknown>;
+  assert.deepEqual(body, {
+    bucket: BUCKET,
+    key: SESSION_KEY,
+    expiresAt: 1_893_456_000,
+  });
+  assert.ok(commandSeen instanceof GetObjectCommand);
+  assert.deepEqual((commandSeen as GetObjectCommand).input, {
+    Bucket: BUCKET,
+    Key: SESSION_KEY,
+  });
+
+  const serialized = JSON.stringify(body);
+  assert.equal(serialized.includes("SECRET_SESSION_VALUE"), false);
+  assert.equal(serialized.includes("OTHER_SECRET_VALUE"), false);
+  assert.equal(serialized.includes("ORIGIN_SECRET"), false);
+});
+
+test("session PUT rejects a malformed storageState without writing S3", async () => {
+  let writes = 0;
+  const s3: AwsSender = {
+    send: async () => {
+      writes += 1;
+      return {};
+    },
+  };
+  const app = appWith(storeHarness(), { send: async () => ({}) }, s3);
+
+  const response = await app.request(
+    jsonRequest("/api/session", "PUT", { cookies: "not-an-array" }),
+  );
+  assert.equal(response.status, 400);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /cookies array/);
+  assert.equal(writes, 0);
+});
+
+test("session PUT writes valid JSON with server-side encryption", async () => {
+  let commandSeen: unknown;
+  const s3: AwsSender = {
+    send: async (command) => {
+      commandSeen = command;
+      return {};
+    },
+  };
+  const app = appWith(storeHarness(), { send: async () => ({}) }, s3);
+  const storageState = { cookies: [{ name: "admn_session", value: "secret" }] };
+
+  const response = await app.request(
+    jsonRequest("/api/session", "PUT", storageState),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.ok(commandSeen instanceof PutObjectCommand);
+  const input = (commandSeen as PutObjectCommand).input;
+  assert.equal(input.Bucket, BUCKET);
+  assert.equal(input.Key, SESSION_KEY);
+  assert.equal(input.ServerSideEncryption, "AES256");
+  assert.deepEqual(JSON.parse(String(input.Body)), storageState);
+});

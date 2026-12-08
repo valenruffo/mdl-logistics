@@ -62,7 +62,9 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
   const id = runId();
   const approvalHash = computeAnyApprovalHash(request);
 
-  // Check for recent duplicate (window: disabled by default)
+  // Fast feedback only: this read is not a reservation. Two submissions can
+  // pass it concurrently; the worker's open-attempt transaction is the
+  // authority that lets only one of them reach the create click.
   const recent = await ddb.send(new QueryCommand({
     TableName: TABLE_NAME,
     KeyConditionExpression: 'messageHash = :hash',

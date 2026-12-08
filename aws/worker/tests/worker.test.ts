@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { computeAnyApprovalHash } from '../../../src/cli/gates';
+import { computeAnyApprovalHash, GateRefused } from '../../../src/cli/gates';
 import { parseMessage } from '../../../src/core/parse-message';
 import { PreClickAbortError, UnknownOutcomeError } from '../../../src/executor/errors';
 import { formFieldsFromRequest, formValuesFromFields } from '../../../src/ui/form';
@@ -17,6 +17,9 @@ const worker = require('../src/index') as {
   modeFromEnv: () => 'create' | 'dry-run';
   executeJourney: (message: any, page: any, options: any) => Promise<any>;
   processMessage: (message: any, page: any, options?: any) => Promise<any>;
+  isDuplicateReservation: (error: unknown) => boolean;
+  isDuplicateWindowRefusal: (error: unknown) => boolean;
+  readDuplicateWindowHours: (raw?: string) => 0 | 24 | 48;
 };
 
 // The ingest module is loaded with in-memory AWS doubles so its duplicate
@@ -214,6 +217,33 @@ function store() {
   };
 }
 
+function runOptions(
+  executor: any,
+  writes: ReturnType<typeof store>,
+  extra: Record<string, unknown> = {},
+): any {
+  return {
+    executor,
+    logger: fakeLogger(),
+    writeAttempt: writes.writeAttempt,
+    writeOutcome: writes.writeOutcome,
+    loadRecords: async () => [],
+    ...extra,
+  };
+}
+
+function priorRun(overrides: Record<string, unknown> = {}): any {
+  return {
+    runId: 'prior-run',
+    recordedAt: new Date().toISOString(),
+    messageHash: 'message-hash',
+    approvalHash: 'prior-approval',
+    confirmationToken: '',
+    outcome: null,
+    ...overrides,
+  };
+}
+
 function withEnv(name: string, value: string | undefined): () => void {
   const previous = process.env[name];
   if (value === undefined) delete process.env[name];
@@ -233,12 +263,7 @@ test('default mode calls runCreate with the injected page, trace off and /tmp ar
     const { executor, calls } = fakeExecutor();
     const writes = store();
 
-    const result = await worker.processMessage(message, fake.page, {
-      executor,
-      logger: fakeLogger(),
-      writeAttempt: writes.writeAttempt,
-      writeOutcome: writes.writeOutcome,
-    });
+    const result = await worker.processMessage(message, fake.page, runOptions(executor, writes));
 
     assert.equal(result.kind, 'created');
     assert.equal(calls.create.length, 1);
@@ -269,12 +294,7 @@ test('dry-run mode calls runDryRun, logs the stop and writes no attempt or creat
     const writes = store();
     const logger = fakeLogger();
 
-    const result = await worker.processMessage(buildMessage(), fake.page, {
-      executor,
-      logger,
-      writeAttempt: writes.writeAttempt,
-      writeOutcome: writes.writeOutcome,
-    });
+    const result = await worker.processMessage(buildMessage(), fake.page, runOptions(executor, writes, { logger }));
 
     assert.equal(result.kind, 'dry-run');
     assert.equal(calls.create.length, 0);
@@ -306,12 +326,7 @@ test('a pre-click abort resolves as not-created and is consumed', async () => {
     });
     const writes = store();
 
-    const result = await worker.processMessage(buildMessage(), fake.page, {
-      executor,
-      logger: fakeLogger(),
-      writeAttempt: writes.writeAttempt,
-      writeOutcome: writes.writeOutcome,
-    });
+    const result = await worker.processMessage(buildMessage(), fake.page, runOptions(executor, writes));
 
     assert.equal(result.kind, 'not-created');
     assert.equal(writes.outcomes.length, 1);
@@ -336,18 +351,40 @@ test('a thrown post-click unknown is consumed without throwing', async () => {
     });
     const writes = store();
 
-    const result = await worker.processMessage(buildMessage(), fake.page, {
-      executor,
-      logger: fakeLogger(),
-      writeAttempt: writes.writeAttempt,
-      writeOutcome: writes.writeOutcome,
-    });
+    const result = await worker.processMessage(buildMessage(), fake.page, runOptions(executor, writes));
 
     assert.equal(result.kind, 'unknown');
     assert.equal(writes.outcomes.length, 1);
     assert.equal(writes.outcomes[0].status, 'unknown');
     assert.equal(writes.outcomes[0].shipmentId, null);
     assert.equal(writes.outcomes[0].recordedBy, 'executor');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a login URL after the click does not reclassify an unknown outcome', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor({
+      create: async () => {
+        // The click may already have happened; a login redirect after it must
+        // never turn a possible shipment into a retryable session expiry.
+        fake.page.url = () => 'https://store.example/auth/login?redirect=envionube';
+        throw new UnknownOutcomeError('unknown outcome after clicking "Crear envío"');
+      },
+    });
+    const writes = store();
+
+    const result = await worker.processMessage(buildMessage(), fake.page, runOptions(executor, writes));
+
+    assert.equal(result.kind, 'unknown');
+    assert.equal(result.outcome.status, 'unknown');
+    assert.equal(writes.outcomes[0].status, 'unknown');
+    assert.equal(writes.outcomeWrites[0].options?.sessionExpired, undefined);
   } finally {
     restoreMode();
     restoreOrigin();
@@ -362,12 +399,7 @@ test('an unknown result from the executor is consumed without throwing', async (
     const { executor } = fakeExecutor({ create: async () => UNKNOWN_RESULT });
     const writes = store();
 
-    const result = await worker.processMessage(buildMessage(), fake.page, {
-      executor,
-      logger: fakeLogger(),
-      writeAttempt: writes.writeAttempt,
-      writeOutcome: writes.writeOutcome,
-    });
+    const result = await worker.processMessage(buildMessage(), fake.page, runOptions(executor, writes));
 
     assert.equal(result.kind, 'unknown');
     assert.equal(writes.outcomes[0].status, 'unknown');
@@ -391,12 +423,7 @@ test('a login redirect marks session-expired without running the journey', async
     const { executor, calls } = fakeExecutor();
     const writes = store();
 
-    const result = await worker.processMessage(buildMessage(), fake.page, {
-      executor,
-      logger: fakeLogger(),
-      writeAttempt: writes.writeAttempt,
-      writeOutcome: writes.writeOutcome,
-    });
+    const result = await worker.processMessage(buildMessage(), fake.page, runOptions(executor, writes));
 
     assert.equal(result.kind, 'session-expired');
     assert.equal(calls.create.length, 0, 'the executor never touches an expired session');
@@ -412,6 +439,149 @@ test('a login redirect marks session-expired without running the journey', async
     restoreMode();
     restoreOrigin();
   }
+});
+
+test('the duplicate window defaults to 0 and accepts only 0, 24 and 48', () => {
+  assert.equal(worker.readDuplicateWindowHours(undefined), 0);
+  assert.equal(worker.readDuplicateWindowHours(''), 0);
+  assert.equal(worker.readDuplicateWindowHours('0'), 0);
+  assert.equal(worker.readDuplicateWindowHours('24'), 24);
+  assert.equal(worker.readDuplicateWindowHours('48'), 48);
+  for (const invalid of ['1', '12', '24.0', '-24', 'abc']) {
+    assert.throws(
+      () => worker.readDuplicateWindowHours(invalid),
+      /MDL_DUPLICATE_WINDOW_HOURS must be one of 0, 24, 48/,
+    );
+  }
+});
+
+test('with the default window a repeat is allowed after a created outcome', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const writes = store();
+    const created = priorRun({
+      outcome: {
+        status: 'created',
+        finishedAt: new Date().toISOString(),
+        shipmentId: '#EM1',
+      },
+    });
+
+    const result = await worker.processMessage(
+      buildMessage(),
+      fake.page,
+      runOptions(executor, writes, { loadRecords: async () => [created], windowHours: 0 }),
+    );
+
+    assert.equal(result.kind, 'created');
+    assert.equal(writes.attempts.length, 1);
+    assert.equal(calls.create.length, 1);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('with 24 h a repeat inside the window is refused before the click', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const writes = store();
+    const created = priorRun({
+      outcome: {
+        status: 'created',
+        finishedAt: new Date().toISOString(),
+        shipmentId: '#EM1',
+      },
+    });
+
+    await assert.rejects(
+      worker.processMessage(
+        buildMessage(),
+        fake.page,
+        runOptions(executor, writes, { loadRecords: async () => [created], windowHours: 24 }),
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof GateRefused);
+        assert.match(error.message, /already created a shipment/);
+        return true;
+      },
+    );
+
+    assert.equal(writes.attempts.length, 0, 'the refusal happens before the attempt write');
+    assert.equal(calls.create.length, 0, 'the executor never clicks');
+    assert.equal(fake.gotos.length, 0, 'the panel is not opened');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('an unresolved attempt blocks whatever the duplicate window says', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    for (const windowHours of [0, 24, 48] as const) {
+      const fake = fakePage();
+      const { executor, calls } = fakeExecutor();
+      const writes = store();
+      const open = priorRun({ outcome: null });
+
+      await assert.rejects(
+        worker.processMessage(
+          buildMessage(),
+          fake.page,
+          runOptions(executor, writes, { loadRecords: async () => [open], windowHours }),
+        ),
+        (error: unknown) => {
+          assert.ok(error instanceof GateRefused);
+          assert.match(error.message, /attempted-unresolved/);
+          return true;
+        },
+      );
+
+      assert.equal(writes.attempts.length, 0);
+      assert.equal(calls.create.length, 0);
+      assert.equal(fake.gotos.length, 0);
+    }
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a duplicate window refusal is a consumed GateRefused, not a reservation error', () => {
+  assert.equal(
+    worker.isDuplicateWindowRefusal(
+      new GateRefused('refused: a previous run for this message is attempted-unresolved', []),
+    ),
+    true,
+  );
+  assert.equal(
+    worker.isDuplicateWindowRefusal(
+      new GateRefused('the run record dynamodb:table/run already exists', []),
+    ),
+    false,
+  );
+});
+
+test('a duplicate or in-flight reservation is consumed instead of retried', () => {
+  assert.equal(
+    worker.isDuplicateReservation(
+      new GateRefused('the run record dynamodb:table/run already exists', []),
+    ),
+    true,
+  );
+  assert.equal(
+    worker.isDuplicateReservation(new GateRefused('could not write the run record', [])),
+    false,
+  );
+  assert.equal(worker.isDuplicateReservation(new Error('socket hang up')), false);
 });
 
 test('ingest does not block a retry after a session-expired attempt', async () => {
@@ -444,6 +614,27 @@ test('ingest does not block a retry after a session-expired attempt', async () =
   } finally {
     ingestQueryItems = [];
     ingestSent.length = 0;
+  }
+});
+
+test('a missing or blank approval hash is refused before the browser opens', async () => {
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    for (const approvalHash of [undefined, null, '', '   ']) {
+      const fake = fakePage();
+      const { executor, calls } = fakeExecutor();
+      const message = buildMessage({ approvalHash });
+
+      await assert.rejects(
+        worker.executeJourney(message, fake.page, { executor, logger: fakeLogger() }),
+        /approval hash is required/,
+      );
+      assert.equal(fake.gotos.length, 0, 'the panel is not opened');
+      assert.equal(calls.create.length, 0);
+      assert.equal(calls.dryRun.length, 0);
+    }
+  } finally {
+    restoreOrigin();
   }
 });
 

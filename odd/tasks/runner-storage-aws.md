@@ -132,6 +132,17 @@ outcome file; both are part of the switch or the system has two truths and an
 unresolvable gate. The operator picked "Construir el cutover completo" over
 leaving the table as a copy or dual-writing without moving the gate.
 
+L10 (independent verifier, second pass): the attempt and the `__open__`
+sentinel are one transaction, but a terminal outcome's update and the sentinel
+delete were not. They must be one transaction too, so a failure leaves the
+attempt open instead of half-released. The real-table conformance suite shares
+message hashes across subtests and leaves sentinels behind, so it proves
+nothing; it is split into raw-document conformance with the guard disabled and
+dedicated guard tests with unique hashes and explicit cleanup. The worker also
+needs the gate at execution time for the configured window: the open sentinel
+is a concurrency mutex, not a substitute for the duplicate rule that lets a
+repeat through when the operator disabled the window.
+
 L9 (verbatim, the operator drops the history): "peor que es el cutover no
 entiedo apra que es? osea toda LA DATA QUE HAY AHORA ME CHUPA UN HUEVO, no me
 interesa migrar nada, empezamos de 0". There is no migration. The 17 imported
