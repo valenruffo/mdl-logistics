@@ -52,7 +52,7 @@ put would reintroduce the forever-block v0.6.0 removed.
 | T1 | `src/cli/runStore.ts` + file backend; `runRecord.ts` delegates to it as documented wrappers | S1, S2, S4 | worker | done — `ce002b6` |
 | T2 | Conformance suite in `tests/unit/run-store.test.ts`, wired into `npm test` | S3 | worker | done — `ce002b6` |
 | T3 | DynamoDB adapter + table + conform test runner | S3, S5 | worker | done — `82b3ea3` (table authorized 2026-12-05) |
-| T4 | Production switch on the VPS: run the conformance suite against a real table with today's records imported | S3, S5 | inline | blocked on an explicit authorization to import the real records |
+| T4 | Import today's records, compare, then decide whether production reads the table | S3, S5 | inline | imported and compared; production switch awaits the operator's decision |
 
 ## DynamoDB design (for 1b, not built in this slice)
 
@@ -111,3 +111,12 @@ integration conformance 16/16 against the real table, with the table counted at
 integration test refuses to run without `MDL_RUN_STORE_TABLE=mdl-shipment-attempts`
 and never prints other items. No real record has been imported, and production
 still reads and writes the files.
+
+L7 (import and comparison, authorized by the operator): the 17 attempts and
+17 outcomes were copied from the container to a temporary directory (the VPS
+copy and the local export were deleted afterwards) and imported once. Evidence:
+the gate projection `loadAll()` from DynamoDB is deep-equal to the files' for
+all 17, and all 17 raw items were read back and compared field by field against
+their source documents, including the payload and the outcome map (17/17 exact).
+The table holds exactly 17 items. Production still reads and writes the files:
+the switch is an explicit decision, not a side effect of the import.
