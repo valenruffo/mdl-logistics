@@ -314,6 +314,24 @@ export const PAGE_HTML = `<!doctype html>
   .worker-progress { display:block; font-size:12px; color:var(--muted); margin-top:4px;
                      font-variant-numeric:tabular-nums; }
   .worker .progress-steps { margin-top:6px; }
+  /* The Resolver control of an open run. It lives inside the row, as a native
+     button whose label is its value, so the one-line summary stays the row's
+     text. The inline form is part of the page: no dialog, no overlay. */
+  .workers-list li[data-resolved="true"] .worker-line::after {
+    content:" · resuelta"; color:var(--muted); font-size:11.5px; }
+  .workers-list .row-actions { display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; }
+  .workers-list input.resolver-toggle, .workers-list input.resolver-choice {
+    width:auto; font:600 12px/1 var(--sans); border-radius:6px; padding:6px 9px; cursor:pointer; }
+  .workers-list input.resolver-toggle { background:transparent; color:var(--ink); border:1px solid var(--line); }
+  .workers-list input.resolver-toggle:hover { border-color:var(--ink); }
+  .workers-list input.resolver-choice { background:var(--accent); color:var(--accent-ink); border:1px solid transparent; }
+  .workers-list .resolver-form { margin-top:6px; }
+  .workers-list .resolver-form .resolver-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .workers-list .resolver-form input.resolver-shipment {
+    width:100%; margin-top:6px; font-size:12.5px; padding:6px 8px; }
+  .workers-list .resolver-form .inline-status { margin:6px 0 0; font-size:12px; }
+  .workers-list .runs-separator { color:var(--muted); font-size:10.5px; text-transform:uppercase;
+                                  letter-spacing:.09em; font-weight:600; }
 
   /* Narrow screens: the rail stacks on top of the work column and flows with
      the page again — sticky, viewport height and overflow clipping are wide

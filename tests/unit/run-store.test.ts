@@ -19,7 +19,11 @@ import {
   type ApprovalRunRecord,
   type RunOutcomeRecord,
 } from '../../src/cli/runRecord';
-import { fileRunStore, type RunStore } from '../../src/cli/runStore';
+import {
+  fileRunStore,
+  ORPHAN_OUTCOME_PROBLEM,
+  type RunStore,
+} from '../../src/cli/runStore';
 
 export interface RunStoreConformanceHarness {
   readonly store: RunStore;
@@ -93,6 +97,60 @@ export function runStoreConformance(name: string, factory: RunStoreConformanceFa
     await suite.test('a missing store reads as no attempts', async () => {
       await withHarness(factory, async ({ store }) => {
         assert.deepEqual(await store.loadAll(), []);
+        assert.deepEqual(await store.listDocuments(), []);
+      });
+    });
+
+    await suite.test('listDocuments joins the attempt and its outcome', async () => {
+      await withHarness(factory, async ({ store }) => {
+        await store.writeAttempt(attempt('run-doc-join'));
+        await store.writeOutcome(outcome('run-doc-join'));
+
+        assert.deepEqual(await store.listDocuments(), [
+          {
+            runId: 'run-doc-join',
+            attempt: attempt('run-doc-join'),
+            outcome: outcome('run-doc-join'),
+            problems: [],
+          },
+        ]);
+      });
+    });
+
+    await suite.test('listDocuments keeps an orphan outcome with a problem', async () => {
+      await withHarness(factory, async ({ store, writeRawOutcome }) => {
+        await writeRawOutcome('run-doc-orphan', JSON.stringify(outcome('run-doc-orphan')));
+
+        const documents = await store.listDocuments();
+        assert.equal(documents.length, 1);
+        const [document] = documents;
+        assert.ok(document);
+        assert.equal(document.runId, 'run-doc-orphan');
+        assert.equal(document.attempt, null);
+        assert.deepEqual(document.outcome, outcome('run-doc-orphan'));
+        assert.deepEqual(document.problems, [ORPHAN_OUTCOME_PROBLEM]);
+      });
+    });
+
+    await suite.test('listDocuments reports malformed attempts and outcomes instead of throwing', async () => {
+      await withHarness(factory, async ({ store, writeRawAttempt, writeRawOutcome }) => {
+        await writeRawAttempt('run-doc-broken', '{ this is not json');
+        await store.writeAttempt(attempt('run-doc-broken-outcome'));
+        await writeRawOutcome('run-doc-broken-outcome', '{ this is not json');
+
+        const documents = await store.listDocuments();
+        const brokenAttempt = documents.find((document) => document.runId === 'run-doc-broken');
+        assert.ok(brokenAttempt);
+        assert.equal(brokenAttempt.attempt, null);
+        assert.ok(brokenAttempt.problems.length > 0);
+
+        const brokenOutcome = documents.find(
+          (document) => document.runId === 'run-doc-broken-outcome',
+        );
+        assert.ok(brokenOutcome);
+        assert.deepEqual(brokenOutcome.attempt, attempt('run-doc-broken-outcome'));
+        assert.equal(brokenOutcome.outcome, null);
+        assert.ok(brokenOutcome.problems.length > 0);
       });
     });
 

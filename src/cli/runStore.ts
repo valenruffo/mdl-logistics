@@ -20,7 +20,27 @@ export interface RunStore {
   writeAttempt(record: ApprovalRunRecord): Promise<string>;
   writeOutcome(outcome: RunOutcomeRecord): Promise<string>;
   describe(runId: string): { record: string; outcome: string };
+  listDocuments(): Promise<RunRecordDocument[]>;
 }
+
+/**
+ * The raw documents of one run, for readers that must show a damaged record
+ * instead of refusing the whole listing (the console). The gate keeps using
+ * `loadAll`, which stays fail-closed.
+ */
+export interface RunRecordDocument {
+  runId: string;
+  /** Parsed JSON of the pre-click record, or null when unreadable/missing. */
+  attempt: Record<string, unknown> | null;
+  /** Parsed JSON of the outcome, or null when missing/unreadable. */
+  outcome: Record<string, unknown> | null;
+  /** Human-readable problems for this run, in the console's existing words. */
+  problems: string[];
+}
+
+/** The console's orphan-outcome warning, shared by both backends. */
+export const ORPHAN_OUTCOME_PROBLEM =
+  'hay un desenlace sin su registro previo: el archivo no corresponde a ningún run leído';
 
 export function attemptRecordPath(dir: string, runId: string): string {
   return `${dir}/${runId}${ATTEMPT_SUFFIX}`;
@@ -48,6 +68,148 @@ function isMissingFile(error: unknown): boolean {
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+interface RawDocumentRead {
+  value: Record<string, unknown> | null;
+  problems: string[];
+}
+
+/** The tolerant counterpart of the gate's fail-closed attempt read. */
+async function readAttemptDocument(path: string): Promise<RawDocumentRead> {
+  let text: string;
+  try {
+    text = await readFile(path, { encoding: 'utf8' });
+  } catch (error) {
+    return {
+      value: null,
+      problems: [`no se pudo leer el registro: ${describeError(error)}`],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {
+      value: null,
+      problems: [
+        'no se pudo leer el registro: el archivo no es JSON válido (no se copia su contenido)',
+      ],
+    };
+  }
+
+  if (!isRecord(parsed)) {
+    return { value: null, problems: ['el registro no es un objeto JSON'] };
+  }
+
+  const problems: string[] = [];
+  if (textOf(parsed, 'messageHash') === null) problems.push('el registro no trae messageHash');
+  if (textOf(parsed, 'approvalHash') === null) problems.push('el registro no trae approvalHash');
+
+  // A record the gate would refuse is not a usable document either; the
+  // console shows the problem instead of the row.
+  if (problems.length > 0) return { value: null, problems };
+  return { value: parsed, problems: [] };
+}
+
+/** The tolerant counterpart of the gate's fail-closed outcome read. */
+async function readOutcomeDocument(path: string): Promise<RawDocumentRead> {
+  let text: string;
+  try {
+    text = await readFile(path, { encoding: 'utf8' });
+  } catch (error) {
+    return {
+      value: null,
+      problems: [
+        `el desenlace no se pudo leer y se trata como no resuelto: ${describeError(error)}`,
+      ],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {
+      value: null,
+      problems: [
+        'el desenlace no se pudo leer y se trata como no resuelto: el archivo no es JSON válido (no se copia su contenido)',
+      ],
+    };
+  }
+
+  if (!isRecord(parsed)) {
+    return {
+      value: null,
+      problems: ['el desenlace no es un objeto JSON: se trata como no resuelto'],
+    };
+  }
+
+  const status = textOf(parsed, 'status');
+  if (status === null || !OUTCOME_STATUSES.includes(status as RunOutcomeStatus)) {
+    return {
+      value: null,
+      problems: [
+        'el desenlace trae un status que no se puede usar: se trata como no resuelto (no se copia el valor)',
+      ],
+    };
+  }
+
+  return { value: parsed, problems: [] };
+}
+
+async function listDocumentsFromDirectory(dir: string): Promise<RunRecordDocument[]> {
+  let entries: string[];
+  try {
+    entries = (await readdir(dir)).sort();
+  } catch (error) {
+    if (isMissingFile(error)) return [];
+    throw new GateRefused(`could not read the run-record directory ${dir}`, [describeError(error)]);
+  }
+
+  const attemptNames = entries.filter(
+    (name) => name.endsWith(ATTEMPT_SUFFIX) && !name.endsWith(OUTCOME_SUFFIX),
+  );
+  const outcomeNames = entries.filter((name) => name.endsWith(OUTCOME_SUFFIX));
+  const outcomeNameSet = new Set(outcomeNames);
+
+  const documents: RunRecordDocument[] = [];
+  for (const name of attemptNames) {
+    const runId = name.slice(0, -ATTEMPT_SUFFIX.length);
+    const attempt = await readAttemptDocument(`${dir}/${name}`);
+    const problems = [...attempt.problems];
+
+    let outcome: Record<string, unknown> | null = null;
+    const outcomeName = `${runId}${OUTCOME_SUFFIX}`;
+    if (outcomeNameSet.has(outcomeName)) {
+      const read = await readOutcomeDocument(`${dir}/${outcomeName}`);
+      outcome = read.value;
+      // The file console never opens the outcome of a record it could not
+      // read, so its warning carries the attempt problem alone.
+      if (attempt.value !== null) problems.push(...read.problems);
+    }
+
+    documents.push({ runId, attempt: attempt.value, outcome, problems });
+  }
+
+  for (const name of outcomeNames) {
+    const runId = name.slice(0, -OUTCOME_SUFFIX.length);
+    if (attemptNames.includes(`${runId}${ATTEMPT_SUFFIX}`)) continue;
+
+    // The file console does not open an orphan outcome: its warning is the
+    // orphan itself. Keep the parsed document for the raw API, but do not add
+    // a second problem the file path never reports.
+    const read = await readOutcomeDocument(`${dir}/${name}`);
+    documents.push({
+      runId,
+      attempt: null,
+      outcome: read.value,
+      problems: [ORPHAN_OUTCOME_PROBLEM],
+    });
+  }
+
+  return documents;
 }
 
 async function readOutcome(path: string): Promise<ExistingRun['outcome']> {
@@ -148,6 +310,10 @@ export function fileRunStore(dir: string): RunStore {
   return {
     async loadAll(): Promise<ExistingRun[]> {
       return loadAllFromDirectory(dir);
+    },
+
+    async listDocuments(): Promise<RunRecordDocument[]> {
+      return listDocumentsFromDirectory(dir);
     },
 
     async writeAttempt(record: ApprovalRunRecord): Promise<string> {

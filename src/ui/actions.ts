@@ -45,8 +45,10 @@ import {
   outcomeRecordPath,
   writeAttemptRecord,
   writeOutcomeRecord,
+  type ApprovalRunRecord,
   type RunOutcomeRecord,
 } from '../cli/runRecord';
+import type { RunStore } from '../cli/runStore';
 import { CARRIER_NAME } from '../core/carrier';
 import { DEFAULT_CONFIG } from '../core/config';
 import { parseMessage } from '../core/parse-message';
@@ -77,6 +79,13 @@ export interface ActionDeps {
   /** Where the durable run records live (`artifacts/run-records` in production). */
   recordDir: string;
   /**
+   * The storage backend in force. Absent or `null` means the legacy file
+   * functions over `recordDir`, which is exactly the pre-DynamoDB behavior.
+   * `src/ui/main.ts` resolves this once from `MDL_RUN_STORE`; tests may inject a
+   * store, and every read/write of the run evidence goes through it.
+   */
+  runStore?: RunStore | null;
+  /**
    * Where the agent's settings live (`artifacts/settings.json` in production,
    * wired in `src/ui/main.ts` the same way as `recordDir`). Absent means the
    * in-code defaults — the disabled window — and reads no file at all, so a test
@@ -89,6 +98,34 @@ export interface ActionDeps {
    * default, so a caller that only runs the create path keeps working unchanged.
    */
   console?: ConsoleOverrides;
+}
+
+/** The active backend, or `null` when the caller is on the legacy file path. */
+function storeOf(deps: ActionDeps): RunStore | null {
+  return deps.runStore ?? null;
+}
+
+/** The human-readable labels for one run's two documents, wherever they live. */
+function pathsFor(deps: ActionDeps, runId: string): { record: string; outcome: string } {
+  const store = storeOf(deps);
+  if (store !== null) return store.describe(runId);
+  return {
+    record: attemptRecordPath(deps.recordDir, runId),
+    outcome: outcomeRecordPath(deps.recordDir, runId),
+  };
+}
+
+/** The gate's fail-closed read, through the active store or the legacy files. */
+async function loadRecords(deps: ActionDeps): Promise<ExistingRun[]> {
+  const store = storeOf(deps);
+  return store === null ? await loadRunRecords(deps.recordDir) : await store.loadAll();
+}
+
+/** The pre-click write, through the active store or the legacy file function. */
+async function writeAttempt(deps: ActionDeps, record: ApprovalRunRecord): Promise<void> {
+  const store = storeOf(deps);
+  if (store === null) await writeAttemptRecord(deps.recordDir, record);
+  else await store.writeAttempt(record);
 }
 
 function refusalOf(stage: RefusalStage, error: unknown): RunResponse {
@@ -397,7 +434,7 @@ export async function runAttempt(input: RunInput, deps: ActionDeps): Promise<Run
 
   let records: ExistingRun[];
   try {
-    records = await loadRunRecords(deps.recordDir);
+    records = await loadRecords(deps);
   } catch (error) {
     return refusalOf('prior-attempt', error);
   }
@@ -428,11 +465,13 @@ async function create(
   startedAtMs: number,
 ): Promise<RunResponse> {
   const runId = `${stamp()}-${messageHash.slice(0, 12)}`;
-  const recordPath = attemptRecordPath(deps.recordDir, runId);
-  const outcomePath = outcomeRecordPath(deps.recordDir, runId);
+  const paths = pathsFor(deps, runId);
+  const recordPath = paths.record;
+  const outcomePath = paths.outcome;
+  const store = storeOf(deps);
 
   try {
-    await writeAttemptRecord(deps.recordDir, {
+    await writeAttempt(deps, {
       runId,
       recordedAt: new Date().toISOString(),
       messageFile: '(pasted in the UI)',
@@ -453,7 +492,10 @@ async function create(
       reason: `the run record could not be written, so the click was not attempted: ${messageOf(error)}`,
       details: [],
       recordPath: null,
-      note: `revisá los permisos de ${deps.recordDir}`,
+      note:
+        store === null
+          ? `revisá los permisos de ${deps.recordDir}`
+          : `revisá el almacén de registros: ${recordPath}`,
       durationMs: null,
     };
   }
@@ -606,9 +648,143 @@ async function create(
 
 async function writeOutcome(deps: ActionDeps, outcome: RunOutcomeRecord): Promise<void> {
   try {
-    await writeOutcomeRecord(deps.recordDir, outcome);
+    const store = storeOf(deps);
+    if (store === null) await writeOutcomeRecord(deps.recordDir, outcome);
+    else await store.writeOutcome(outcome);
   } catch {
     // The attempt record is the one that matters for the gate; a missing outcome
     // keeps the run fail-closed, which is the safe direction.
   }
+}
+
+// ---------------------------------------------------------- human resolution
+
+export type HumanResolutionStatus = 'not-created' | 'created';
+
+export type ResolveRunRefusal = 'invalid' | 'not-found' | 'already-resolved' | 'failed';
+
+export type ResolveRunResult =
+  | {
+      ok: true;
+      /** The action's own word, symmetric with `RunResponse.status`. */
+      status: 'resolved';
+      outcome: RunOutcomeRecord;
+      recordPath: string;
+      outcomePath: string;
+    }
+  | {
+      ok: false;
+      /** The refusal kind, also available as `kind` for the route's status map. */
+      status: ResolveRunRefusal;
+      kind: ResolveRunRefusal;
+      reason: string;
+    };
+
+/** A file-name-safe run id: the two stores use it as a key/path component. */
+const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function usableRunId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    RUN_ID_PATTERN.test(value) &&
+    !value.includes('..')
+  );
+}
+
+function refusal(kind: ResolveRunRefusal, reason: string): ResolveRunResult {
+  return { ok: false, status: kind, kind, reason };
+}
+
+/**
+ * The operator's own reconciliation of an open run (S7).
+ *
+ * This is the human resolution the gate has always demanded, not a bypass: it
+ * writes exactly one outcome onto an existing attempt, through the store in
+ * force, with `recordedBy: 'human'`. A run that already has a `created` or
+ * `not-created` outcome refuses a second resolution; an `unknown` outcome is
+ * still open, so it can be resolved. `created` needs the shipment id the
+ * operator read in the panel.
+ */
+export async function resolveRun(input: unknown, deps: ActionDeps): Promise<ResolveRunResult> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return refusal('invalid', 'the body must be a JSON object');
+  }
+  const body = input as Record<string, unknown>;
+
+  const runId = body['runId'];
+  if (!usableRunId(runId)) {
+    return refusal(
+      'invalid',
+      'runId must be a non-empty string of at most 128 letters, digits, dots, dashes or underscores, with no path traversal',
+    );
+  }
+
+  const status = body['status'];
+  if (status !== 'created' && status !== 'not-created') {
+    return refusal('invalid', 'status must be "created" or "not-created"');
+  }
+
+  const rawShipmentId = body['shipmentId'];
+  let shipmentId: string | null = null;
+  if (status === 'created') {
+    if (typeof rawShipmentId !== 'string' || rawShipmentId.trim() === '') {
+      return refusal('invalid', 'a created resolution needs the non-empty shipmentId that exists in the panel');
+    }
+    shipmentId = rawShipmentId.trim();
+  } else if (rawShipmentId !== undefined && rawShipmentId !== null && rawShipmentId !== '') {
+    return refusal('invalid', 'a not-created resolution takes no shipmentId');
+  }
+
+  let records: ExistingRun[];
+  try {
+    records = await loadRecords(deps);
+  } catch (error) {
+    return refusal('failed', `the run records could not be read: ${messageOf(error)}`);
+  }
+
+  const record = records.find((candidate) => candidate.runId === runId);
+  if (record === undefined) {
+    return refusal('not-found', `no run ${runId} exists`);
+  }
+  if (
+    record.outcome !== null &&
+    (record.outcome.status === 'created' || record.outcome.status === 'not-created')
+  ) {
+    return refusal(
+      'already-resolved',
+      `run ${runId} is already resolved as ${record.outcome.status}; a second resolution is refused`,
+    );
+  }
+
+  const outcome: RunOutcomeRecord = {
+    runId,
+    finishedAt: new Date().toISOString(),
+    status,
+    shipmentId,
+    costShown: { summaryModality: null, detailShipmentData: null },
+    buyButtonVisible: false,
+    buyCardText: null,
+    reconciliation: null,
+    reportPath: '',
+    recordedBy: 'human',
+  };
+
+  const paths = pathsFor(deps, runId);
+  try {
+    const store = storeOf(deps);
+    if (store === null) await writeOutcomeRecord(deps.recordDir, outcome);
+    else await store.writeOutcome(outcome);
+  } catch (error) {
+    return refusal('failed', `the human outcome could not be written: ${messageOf(error)}`);
+  }
+
+  return {
+    ok: true,
+    status: 'resolved',
+    outcome,
+    recordPath: paths.record,
+    outcomePath: paths.outcome,
+  };
 }

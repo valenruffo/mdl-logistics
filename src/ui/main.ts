@@ -23,6 +23,7 @@
  */
 import { ARTIFACTS_DIR } from './console';
 import { RUN_RECORD_DIR } from '../cli/runRecord';
+import { runStoreFromEnv } from '../cli/runStoreSelect';
 import { SETTINGS_PATH } from './settings';
 import type { ActionDeps, UiExecutor } from './actions';
 import {
@@ -43,9 +44,15 @@ const executor: UiExecutor = {
   runCreate: async (input) => (await import('../executor/run')).runCreate(input),
 };
 
+// One storage choice for the whole process: the gate, the console and every
+// write use the same backend. `null` is the legacy file path over
+// `RUN_RECORD_DIR`, so a deployment without MDL_RUN_STORE keeps its files.
+const runStore = runStoreFromEnv(process.env, RUN_RECORD_DIR);
+
 const deps: ActionDeps = {
   executor,
   recordDir: RUN_RECORD_DIR,
+  runStore,
   settingsPath: SETTINGS_PATH,
   console: {
     artifactsDir: ARTIFACTS_DIR,

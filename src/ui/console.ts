@@ -35,6 +35,8 @@
 import { statSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { humanResolutionHint } from '../cli/gates';
+import { ORPHAN_OUTCOME_PROBLEM } from '../cli/runStore';
+import type { RunRecordDocument, RunStore } from '../cli/runStore';
 import { readEnv, readEnvBool } from '../executor/env';
 import { messageOf } from '../executor/errors';
 import { STORE_ORIGIN_VARIABLE, resolveStoreOrigin } from '../executor/panel';
@@ -105,6 +107,12 @@ export interface ConsoleDeps {
    * working directory.
    */
   settingsPath?: string;
+  /**
+   * The run store in force. Absent keeps the console's original direct file
+   * reader, byte-identical to the file mode; present, every run the console
+   * shows comes from the store's raw documents.
+   */
+  runStore?: RunStore;
 }
 
 export interface ConsoleOverrides {
@@ -113,6 +121,7 @@ export interface ConsoleOverrides {
   sessionCheckRunner?: SessionCheckRunner;
   processInfo?: ProcessInfo;
   settingsPath?: string;
+  runStore?: RunStore;
 }
 
 /** Fills every console dependency with the repository's own default. */
@@ -124,6 +133,9 @@ export function resolveConsoleDeps(input: ConsoleOverrides & { recordDir: string
     sessionCheckRunner: input.sessionCheckRunner ?? runSessionCheckScript,
     processInfo: input.processInfo ?? readProcessInfo(),
     ...(input.settingsPath === undefined ? {} : { settingsPath: input.settingsPath }),
+    ...(input.runStore === undefined || input.runStore === null
+      ? {}
+      : { runStore: input.runStore }),
   };
 }
 
@@ -693,7 +705,185 @@ async function readOutcome(
   raw.reportPath = reportPath === null || reportPath.trim() === '' ? null : reportPath;
 }
 
+/**
+ * A document's attempt and outcome projected into the same row shape the file
+ * reader builds. The document is already validated by the store, so this only
+ * applies the console's field mapping and artifact rules.
+ */
+function rawRunFromDocument(document: RunRecordDocument): RawRun {
+  const parsed = document.attempt;
+  if (parsed === null) throw new Error('a document without an attempt has no row');
+
+  const row: RunRow = {
+    runId: textOf(parsed, 'runId') ?? document.runId,
+    recordedAt: textOf(parsed, 'recordedAt'),
+    messageHashShort: shortHash(textOf(parsed, 'messageHash')),
+    approvalHashShort: shortHash(textOf(parsed, 'approvalHash')),
+    status: textOf(parsed, 'status'),
+    outcome: null,
+    outcomeFinishedAt: null,
+    shipmentId: null,
+    durationMs: null,
+    artifactDir: null,
+    unresolved: true,
+    resolution: null,
+    problems: [...document.problems],
+  };
+
+  if (row.messageHashShort === null) row.problems.push('el registro no trae messageHash');
+  if (row.approvalHashShort === null) row.problems.push('el registro no trae approvalHash');
+
+  let reportPath: string | null = null;
+  if (document.outcome !== null) {
+    const status = textOf(document.outcome, 'status');
+    if (status !== null && OUTCOME_STATUSES.includes(status as RecordedOutcomeStatus)) {
+      row.outcome = status as RecordedOutcomeStatus;
+      row.outcomeFinishedAt = textOf(document.outcome, 'finishedAt');
+      row.shipmentId = textOf(document.outcome, 'shipmentId');
+
+      const duration = document.outcome['durationMs'];
+      row.durationMs =
+        typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? duration : null;
+
+      const recorded = textOf(document.outcome, 'reportPath');
+      reportPath = recorded === null || recorded.trim() === '' ? null : recorded;
+    } else {
+      row.problems.push(
+        'el desenlace trae un status que no se puede usar: se trata como no resuelto (no se copia el valor)',
+      );
+    }
+  }
+
+  return { row, reportPath };
+}
+
+/**
+ * A store label that is really a file path. The resolution must point at the
+ * console control, never at a file the operator would have to write.
+ */
+function isFilePathLabel(label: string): boolean {
+  if (isAbsolutePath(label)) return true;
+  if (label.endsWith('.json')) return true;
+  return (
+    (label.includes('/') || label.includes('\\')) && relativeSegments(label) !== null
+  );
+}
+
+/**
+ * The store-mode resolution: the console's own control, with the store's labels
+ * as references when they are identifiers rather than file paths.
+ */
+function storeResolutionHint(store: RunStore, runId: string): string {
+  const labels = store.describe(runId);
+  const references: string[] = [];
+  if (!isFilePathLabel(labels.record)) references.push(`registro: ${labels.record}`);
+  if (!isFilePathLabel(labels.outcome)) references.push(`desenlace: ${labels.outcome}`);
+  const suffix = references.length === 0 ? '' : ` (${references.join('; ')})`;
+
+  return `resolvé desde la consola: sin crear, o creado con el #EM que figure en el panel${suffix}`;
+}
+
+/**
+ * The store-backed run listing. It must be indistinguishable from the file
+ * reader for the same documents: same rows, same problems, same warnings, same
+ * cap and order. A store failure is a warning, never a thrown request.
+ */
+async function readRunsFromStore(deps: ConsoleDeps, store: RunStore): Promise<RunsSection> {
+  const warnings: Warning[] = [];
+
+  let documents: RunRecordDocument[];
+  try {
+    documents = await store.listDocuments();
+  } catch (error) {
+    warnings.push({
+      source: deps.recordDir,
+      message: `no se pudo leer el directorio de registros: ${messageOf(error)}`,
+    });
+    return { rows: [], total: 0, warnings };
+  }
+
+  // The file reader walks attempt names first and orphan outcomes last, both
+  // alphabetically; reproduce that order for warnings. Rows are sorted below.
+  const ordered = [...documents].sort((left, right) => left.runId.localeCompare(right.runId));
+  const isOrphan = (document: RunRecordDocument): boolean =>
+    document.attempt === null && document.problems.includes(ORPHAN_OUTCOME_PROBLEM);
+
+  const runs: RawRun[] = [];
+  for (const document of ordered) {
+    if (isOrphan(document)) continue;
+
+    if (document.attempt === null) {
+      const labels = store.describe(document.runId);
+      warnings.push({ source: labels.record, message: document.problems.join(' · ') });
+      continue;
+    }
+
+    const raw = rawRunFromDocument(document);
+
+    raw.row.unresolved = raw.row.outcome === null || raw.row.outcome === 'unknown';
+    if (raw.row.unresolved) {
+      raw.row.resolution = storeResolutionHint(store, raw.row.runId);
+    }
+
+    if (raw.reportPath !== null) {
+      const recorded = artifactDirOf(raw.reportPath, deps.artifactsDir);
+      if (recorded === null) {
+        raw.row.problems.push(
+          `el desenlace nombra ${JSON.stringify(raw.reportPath)}, que no es una ruta utilizable bajo el directorio de artefactos`,
+        );
+      } else {
+        raw.row.artifactDir = recorded.dir;
+        if (!recorded.exists) {
+          raw.row.problems.push(`el directorio de artefactos ${recorded.dir} no existe en disco`);
+        }
+      }
+    } else if (raw.row.outcome === null) {
+      raw.row.problems.push(
+        'el registro no dice dónde quedaron los artefactos: no hay desenlace escrito',
+      );
+    } else {
+      raw.row.problems.push('el desenlace no nombra un informe del ejecutor');
+    }
+
+    runs.push(raw);
+  }
+
+  for (const document of ordered) {
+    if (!isOrphan(document)) continue;
+    const labels = store.describe(document.runId);
+    warnings.push({
+      source: labels.outcome,
+      message: document.problems.join(' · ') || ORPHAN_OUTCOME_PROBLEM,
+    });
+  }
+
+  const rows = runs.map((raw) => raw.row);
+  rows.sort((left, right) => {
+    const leftKey = left.recordedAt ?? left.runId;
+    const rightKey = right.recordedAt ?? right.runId;
+    return rightKey.localeCompare(leftKey);
+  });
+
+  if (rows.length > CONSOLE_MAX_RUNS) {
+    warnings.push({
+      source: deps.recordDir,
+      message: `se muestran los ${CONSOLE_MAX_RUNS} registros más nuevos de ${rows.length}`,
+    });
+  }
+
+  return {
+    rows: rows.slice(0, CONSOLE_MAX_RUNS),
+    total: rows.length,
+    warnings,
+  };
+}
+
 async function readRuns(deps: ConsoleDeps): Promise<RunsSection> {
+  const store = deps.runStore;
+  // `null` is the server's explicit legacy-file value; only an actual store
+  // moves the listing away from the original file reader.
+  if (store !== undefined && store !== null) return readRunsFromStore(deps, store);
+
   const warnings: Warning[] = [];
 
   let names: string[];

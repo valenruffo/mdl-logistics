@@ -26,11 +26,13 @@
  * cookie is not a session: same `302`/`401`, nothing partial.
  *
  * The routes are data (`createRoutes`) so the surface can be asserted instead of
- * trusted: the only mutating shipment route is `/api/run`, which itself refuses
- * a duplicate or unresolved attempt in `actions.ts`, and the only routes that
- * leave the process are `/api/session-check` and the five session-renewal routes,
- * which open a browser because the operator asked for it. Everything else is a
- * read of `/api/console`, which returns a JSON snapshot and never file bytes.
+ * trusted: the only shipment-creating route is `/api/run`, which itself refuses
+ * a duplicate or unresolved attempt in `actions.ts`. `POST /api/runs/resolve`
+ * creates nothing: it writes the human outcome the gate asks for, through the
+ * same store. The only routes that leave the process are `/api/session-check`
+ * and the five session-renewal routes, which open a browser because the
+ * operator asked for it. Everything else is a read of `/api/console`, which
+ * returns a JSON snapshot and never file bytes.
  *
  * **The renewal dialog is the one browser driven request by request**
  * (`session-login.ts`, S8-S12). Its five routes are protected like every other
@@ -74,7 +76,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { isIP } from 'node:net';
 
 import { messageOf } from '../executor/errors';
-import { analyzeMessage, type ActionDeps } from './actions';
+import { analyzeMessage, resolveRun, type ActionDeps } from './actions';
 import {
   LOGIN_API_PATH,
   LOGIN_BUSY_MESSAGE,
@@ -94,8 +96,8 @@ import {
   type AuthRuntime,
   type StoredPasswordHash,
 } from './auth';
-import { CLIENT_JS } from './client';
-import { performSessionCheck, readConsole, resolveConsoleDeps, type ConsoleDeps } from './console';
+import { CLIENT_JS, RESOLVE_RUN_PATH } from './client';
+import { performSessionCheck, readConsole, resolveConsoleDeps } from './console';
 import { LOGIN_HTML } from './login';
 import { LOCK_BUSY_MESSAGE, withBrowserLock } from './lock';
 import { queueFor } from './queue';
@@ -113,7 +115,7 @@ import {
 } from './session-login';
 import { SETTINGS_VERSION, isDuplicateWindowHours, saveSettings } from './settings';
 
-export { CLIENT_JS, LOCK_BUSY_MESSAGE, LOGIN_HTML, PAGE_HTML };
+export { CLIENT_JS, LOCK_BUSY_MESSAGE, LOGIN_HTML, PAGE_HTML, RESOLVE_RUN_PATH };
 
 /** Loopback only. Not configurable, by design. */
 export const HOST = '127.0.0.1';
@@ -428,11 +430,12 @@ async function login(body: string, context: RouteContext): Promise<UiResponse> {
 }
 
 /**
- * The whole surface of the page. Sixteen routes: the login card, the document,
- * its script, the login and logout actions, the shipment enqueue action, the
- * queue read, the console snapshot, the agent's settings save, the one explicit
- * session check, and the five that drive a session renewal. Nothing else exists
- * to navigate to, and nothing below exists to fetch.
+ * The whole surface of the page. Seventeen routes: the login card, the
+ * document, its script, the login and logout actions, the shipment enqueue
+ * action, the queue read, the human resolution of an open run, the console
+ * snapshot, the agent's settings save, the one explicit session check, and the
+ * five that drive a session renewal. Nothing else exists to navigate to, and
+ * nothing below exists to fetch.
  */
 export interface RouteOptions {
   /**
@@ -444,10 +447,14 @@ export interface RouteOptions {
 }
 
 export function createRoutes(deps: ActionDeps, options: RouteOptions = {}): Route[] {
-  const consoleDeps: ConsoleDeps = resolveConsoleDeps({
+  // The console reads the same store the gate and every write use (S6). In file
+  // mode there is no store at all: the console's own direct file reader stays in
+  // force, so `runStore` must be absent rather than `null`.
+  const consoleDeps = resolveConsoleDeps({
     recordDir: deps.recordDir,
     ...(deps.settingsPath === undefined ? {} : { settingsPath: deps.settingsPath }),
     ...(deps.console ?? {}),
+    ...(deps.runStore === undefined || deps.runStore === null ? {} : { runStore: deps.runStore }),
   });
   // Named `renewal`: `login` in this file is the password route's handler.
   const renewal = options.login ?? productionLoginSession();
@@ -535,6 +542,33 @@ export function createRoutes(deps: ActionDeps, options: RouteOptions = {}): Rout
       purpose: 'la cola de envios en el orden del panel: en proceso, en espera y terminadas, con su desenlace',
       public: false,
       handle: async () => json(200, await queueFor(deps).snapshot()),
+    },
+    {
+      method: 'POST',
+      path: RESOLVE_RUN_PATH,
+      purpose: 'resuelve una corrida abierta con la decision humana: sin crear o creada con su #EM, en el almacen activo',
+      public: false,
+      handle: async (body) => {
+        const parsed = parseBody(body);
+        if (!parsed.ok) return json(400, { status: 'bad-request', reason: parsed.reason });
+
+        const resolved = await resolveRun(parsed.value, deps);
+        if (resolved.ok) {
+          // The updated console snapshot, read through the same active store:
+          // the row the operator just resolved is no longer unresolved.
+          return json(200, await readConsole(consoleDeps));
+        }
+
+        const status =
+          resolved.kind === 'invalid'
+            ? 400
+            : resolved.kind === 'not-found'
+              ? 404
+              : resolved.kind === 'already-resolved'
+                ? 409
+                : 500;
+        return json(status, { status: resolved.kind, reason: resolved.reason });
+      },
     },
     {
       method: 'GET',

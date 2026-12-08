@@ -208,13 +208,25 @@ async function fakeHarness(): Promise<RunStoreConformanceHarness> {
       });
     },
     async writeRawOutcome(runId, contents) {
-      const item = rawAttempt(runId);
-      if (item === undefined) throw new Error('raw outcome without an attempt');
+      let parsed: unknown;
       try {
-        item['outcome'] = JSON.parse(contents);
+        parsed = JSON.parse(contents);
       } catch {
-        item['outcome'] = contents;
+        parsed = contents;
       }
+
+      const item = rawAttempt(runId);
+      if (item === undefined) {
+        // The file layout can hold an orphan outcome; an item can hold the
+        // same raw shape even though the store API refuses to write one.
+        fake.items.set(keyOf(MESSAGE_HASH, runId), {
+          messageHash: MESSAGE_HASH,
+          runId,
+          outcome: parsed,
+        });
+        return;
+      }
+      item['outcome'] = parsed;
     },
     async readRaw(label) {
       const parsed = parseLabel(label);

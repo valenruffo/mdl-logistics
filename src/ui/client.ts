@@ -75,6 +75,9 @@ import {
   SESSION_LOGIN_STATE_PATH,
 } from './session-login';
 
+/** The one human-resolution route. `server.ts` imports this same constant. */
+export const RESOLVE_RUN_PATH = '/api/runs/resolve';
+
 export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, setTimer, clearTimer) {
   'use strict';
 
@@ -84,6 +87,10 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
   // truth for the estimate the progress card shows while the run POST is in
   // flight.
   var JOURNEY_STEPS = ${JSON.stringify(JOURNEY_STEPS)};
+
+  // The one route the resolution control posts to, injected from the server's
+  // own route constant so the page cannot grow a second path.
+  var RESOLVE_URL = ${JSON.stringify(RESOLVE_RUN_PATH)};
 
   var state = {
     message: '',
@@ -870,10 +877,153 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
     return item;
   }
 
+  // ------------------------------------------------------- human resolution
+  //
+  // An unresolved run is the gate's open question. The row carries a Resolver
+  // control that opens an inline form — never a native dialog — with the two
+  // answers the gate accepts. The typed #EM travels only in the POST body: it is
+  // never put in a URL, a title or a log. The result is the console snapshot, so
+  // the panel simply re-reads it through the same helper as every other refresh.
+
+  var openResolver = null;
+
+  function closeResolverForm() {
+    if (openResolver === null) return;
+    openResolver.parent.removeChild(openResolver.node);
+    openResolver = null;
+  }
+
+  /**
+   * A real button whose label is its 'value', not a text node. Keeping the label
+   * out of 'textContent' leaves the run line readable as one line by the
+   * existing readers and tests; the control stays a native, accessible button.
+   */
+  function resolverButton(label, className) {
+    var button = document.createElement('input');
+    button.type = 'button';
+    button.value = label;
+    button.className = className;
+    button.setAttribute('aria-label', label);
+    return button;
+  }
+
+  function resolverStatus(node, text, level) {
+    node.className = 'inline-status' + (level ? ' ' + level : '');
+    node.textContent = text;
+  }
+
+  function submitResolution(runId, status, shipmentId, statusNode) {
+    var body = { runId: runId, status: status };
+    if (status === 'created') body.shipmentId = shipmentId;
+    resolverStatus(statusNode, 'Guardando…', null);
+
+    post(RESOLVE_URL, body).then(function () {
+      closeResolverForm();
+      loadConsole(null);
+    }).catch(function (error) {
+      resolverStatus(statusNode, describeError(error), 'bad');
+    });
+  }
+
+  function openResolver(runId, row) {
+    if (openResolver !== null && openResolver.runId === runId) {
+      closeResolverForm();
+      return;
+    }
+    closeResolverForm();
+
+    var form = make('div', 'resolver-form');
+    form.setAttribute('data-run-id', runId);
+
+    var shipment = document.createElement('input');
+    shipment.type = 'text';
+    shipment.className = 'resolver-shipment';
+    shipment.setAttribute('aria-label', 'Número de envío #EM');
+    shipment.setAttribute('placeholder', '#EM');
+    shipment.autocomplete = 'off';
+    shipment.hidden = true;
+
+    var status = make('p', 'inline-status');
+    status.setAttribute('role', 'status');
+
+    var notCreated = resolverButton('sin crear', 'resolver-choice');
+    var created = resolverButton('creado', 'resolver-choice');
+
+    notCreated.addEventListener('click', function () {
+      submitResolution(runId, 'not-created', null, status);
+    });
+    created.addEventListener('click', function () {
+      if (shipment.hidden) {
+        shipment.hidden = false;
+        resolverStatus(status, 'Escribí el #EM del envío que ya existe.', null);
+        return;
+      }
+      var typed = String(shipment.value || '').trim();
+      if (typed === '') {
+        resolverStatus(status, 'Escribí el #EM del envío.', 'bad');
+        return;
+      }
+      submitResolution(runId, 'created', typed, status);
+    });
+
+    var actions = make('div', 'resolver-actions');
+    actions.appendChild(notCreated);
+    actions.appendChild(created);
+    form.appendChild(actions);
+    form.appendChild(shipment);
+    form.appendChild(status);
+    row.appendChild(form);
+    openResolver = { runId: runId, node: form, parent: row };
+  }
+
+  /**
+   * One console run row. The outcome word is already how a resolved row says it
+   * ('creada', 'sin crear'); an unresolved one gets the Resolver control and a
+   * data mark. The control is a sibling of the line, so the row text stays the
+   * same one-line summary the panel has always shown.
+   */
+  function appendRunRow(list, row) {
+    var item = document.createElement('li');
+    var line = textOr(row.shipmentId, '—') + ' · ' + outcomeWord(row) + ' · ' + timeOf(row.recordedAt);
+    var duration = durationShort(row.durationMs);
+    if (duration !== null) line += ' · ' + duration;
+
+    var lineNode = make('span', 'worker-line', line);
+    if (row.unresolved) {
+      item.setAttribute('data-unresolved', 'true');
+    } else {
+      item.setAttribute('data-resolved', 'true');
+      lineNode.setAttribute('aria-label', line + ' · resuelta');
+    }
+    item.appendChild(lineNode);
+
+    if (row.unresolved) {
+      var toggle = resolverButton('Resolver', 'resolver-toggle');
+      toggle.setAttribute('aria-label', 'Resolver la corrida ' + row.runId);
+      toggle.addEventListener('click', function () {
+        openResolver(row.runId, item);
+      });
+      var actions = make('div', 'row-actions');
+      actions.appendChild(toggle);
+      item.appendChild(actions);
+    }
+
+    list.appendChild(item);
+  }
+
   function renderWorkers(data) {
     var list = byId('workers-list');
     if (!list) return;
+    // An open inline form belongs to the row it was opened from. A poll must not
+    // wipe it while the operator is writing the #EM; the submit closes it before
+    // the console reloads.
+    if (openResolver !== null) {
+      scheduleQueueTimers();
+      return;
+    }
     clear(list);
+
+    var rows = (data && data.runs && data.runs.rows ? data.runs.rows : []);
 
     // v0.4.0: the queue is the panel's source of truth. The server returns the
     // entries in panel order — 'en proceso' first, then 'en espera' oldest
@@ -882,14 +1032,23 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
       state.queue.forEach(function (entry) {
         list.appendChild(renderQueueEntry(entry));
       });
+      // The queue lists its own recent entries, but an open run from before it
+      // (or one whose entry fell out of the window) is still the gate's open
+      // question. Its row stays reachable here so it can be resolved.
+      var open = rows.filter(function (row) { return row.unresolved; }).slice(0, 5);
+      if (open.length > 0) {
+        var heading = make('li', 'runs-separator', 'Corridas sin resolver');
+        list.appendChild(heading);
+        open.forEach(function (row) { appendRunRow(list, row); });
+      }
       scheduleQueueTimers();
       return;
     }
 
     // Nothing was ever stacked in this deployment yet: the panel keeps showing
     // the run records' own rows, exactly as before the queue existed.
-    var rows = (data && data.runs && data.runs.rows ? data.runs.rows : []).slice(0, 5);
-    if (rows.length === 0) {
+    var recent = rows.slice(0, 5);
+    if (recent.length === 0) {
       var empty = document.createElement('li');
       empty.appendChild(make('span', 'meta', 'no hay ningún run registrado todavía'));
       list.appendChild(empty);
@@ -897,14 +1056,7 @@ export const CLIENT_JS = `(function (document, fetch, localStorage, matchMedia, 
       return;
     }
 
-    rows.forEach(function (row) {
-      var item = document.createElement('li');
-      var line = textOr(row.shipmentId, '—') + ' · ' + outcomeWord(row) + ' · ' + timeOf(row.recordedAt);
-      var duration = durationShort(row.durationMs);
-      if (duration !== null) line += ' · ' + duration;
-      item.textContent = line;
-      list.appendChild(item);
-    });
+    recent.forEach(function (row) { appendRunRow(list, row); });
     scheduleQueueTimers();
   }
 

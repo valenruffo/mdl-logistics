@@ -20,7 +20,11 @@ import {
 
 import { GateRefused, type ExistingRun, type RunOutcomeStatus } from './gates';
 import type { ApprovalRunRecord, RunOutcomeRecord } from './runRecord';
-import type { RunStore } from './runStore';
+import {
+  ORPHAN_OUTCOME_PROBLEM,
+  type RunRecordDocument,
+  type RunStore,
+} from './runStore';
 
 export interface DynamoRunStoreOptions {
   /** The dedicated run-record table. */
@@ -63,6 +67,45 @@ function toPlain<T>(value: T): T {
 
 function isConditionalCheckFailed(error: unknown): boolean {
   return isRecord(error) && error['name'] === 'ConditionalCheckFailedException';
+}
+
+interface RawDocumentRead {
+  value: Record<string, unknown> | null;
+  problems: string[];
+}
+
+/** The tolerant counterpart of the gate's fail-closed item read. */
+function readAttemptItem(item: Record<string, unknown>): RawDocumentRead {
+  const problems: string[] = [];
+  if (textOf(item, 'messageHash') === null) problems.push('el registro no trae messageHash');
+  if (textOf(item, 'approvalHash') === null) problems.push('el registro no trae approvalHash');
+
+  // A record the gate would refuse is not a usable document either; the
+  // console shows the problem instead of the row.
+  if (problems.length > 0) return { value: null, problems };
+  return { value: item, problems: [] };
+}
+
+/** The tolerant counterpart of the gate's fail-closed outcome read. */
+function readOutcomeItem(value: unknown): RawDocumentRead {
+  if (!isRecord(value)) {
+    return {
+      value: null,
+      problems: ['el desenlace no es un objeto JSON: se trata como no resuelto'],
+    };
+  }
+
+  const status = textOf(value, 'status');
+  if (status === null || !OUTCOME_STATUSES.includes(status as RunOutcomeStatus)) {
+    return {
+      value: null,
+      problems: [
+        'el desenlace trae un status que no se puede usar: se trata como no resuelto (no se copia el valor)',
+      ],
+    };
+  }
+
+  return { value, problems: [] };
 }
 
 function nextPageKey(
@@ -187,6 +230,100 @@ export function dynamoRunStore(options: DynamoRunStoreOptions): RunStore {
   }
 
   return {
+    async listDocuments(): Promise<RunRecordDocument[]> {
+      const items: unknown[] = [];
+      let exclusiveStartKey: Record<string, unknown> | undefined;
+
+      do {
+        let page;
+        try {
+          page = await client.send(
+            new ScanCommand({
+              TableName: tableName,
+              ConsistentRead: true,
+              ...(exclusiveStartKey === undefined
+                ? {}
+                : { ExclusiveStartKey: exclusiveStartKey }),
+            }),
+          );
+        } catch (error) {
+          throw new GateRefused(
+            `could not read the run records in DynamoDB table ${tableName}`,
+            [describeError(error)],
+          );
+        }
+
+        for (const item of page.Items ?? []) items.push(item);
+
+        exclusiveStartKey = nextPageKey(page.LastEvaluatedKey);
+      } while (exclusiveStartKey !== undefined);
+
+      const documents: RunRecordDocument[] = [];
+      for (const item of items) {
+        if (!isRecord(item)) {
+          documents.push({
+            runId: '(unknown run)',
+            attempt: null,
+            outcome: null,
+            problems: ['el registro no es un objeto JSON'],
+          });
+          continue;
+        }
+
+        const runId = textOf(item, 'runId') ?? '(unknown run)';
+        const rawOutcome = item['outcome'];
+        const hasOutcome = rawOutcome !== undefined && rawOutcome !== null;
+
+        // The item is the attempt plus the outcome attribute; the raw attempt
+        // document is the item without that attribute.
+        const attemptItem: Record<string, unknown> = { ...item };
+        delete attemptItem['outcome'];
+
+        const attemptContent = Object.keys(attemptItem).filter(
+          (key) => key !== 'runId' && key !== 'messageHash',
+        );
+        const orphan = hasOutcome && attemptContent.length === 0;
+
+        let outcome: Record<string, unknown> | null = null;
+        let outcomeProblems: string[] = [];
+        if (hasOutcome) {
+          const read = readOutcomeItem(rawOutcome);
+          outcome = read.value;
+          outcomeProblems = read.problems;
+          // writeOutcome stores the outcome map without its key; restore it so
+          // the raw document has the same shape as the file backend's.
+          if (outcome !== null && textOf(outcome, 'runId') === null) {
+            outcome = { runId, ...outcome };
+          }
+        }
+
+        if (orphan) {
+          documents.push({
+            runId,
+            attempt: null,
+            outcome,
+            problems: [ORPHAN_OUTCOME_PROBLEM],
+          });
+          continue;
+        }
+
+        const attempt = readAttemptItem(attemptItem);
+        documents.push({
+          runId,
+          attempt: attempt.value,
+          outcome,
+          // The file console never opens the outcome of a record it could not
+          // read, so its warning carries the attempt problem alone.
+          problems: [
+            ...attempt.problems,
+            ...(attempt.value === null ? [] : outcomeProblems),
+          ],
+        });
+      }
+
+      return documents;
+    },
+
     async loadAll(): Promise<ExistingRun[]> {
       const items: Record<string, unknown>[] = [];
       let exclusiveStartKey: Record<string, unknown> | undefined;
