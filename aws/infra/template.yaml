@@ -1,0 +1,121 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: MDL Logistics — AWS serverless shipment runner
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    Timeout: 300
+    MemorySize: 2048
+    Environment:
+      Variables:
+        MDL_STORE_ORIGIN: !Ref StoreOrigin
+        MDL_SESSION_BUCKET: !Ref SessionBucket
+        MDL_RUN_STORE_TABLE: mdl-shipment-attempts
+
+Parameters:
+  StoreOrigin:
+    Type: String
+    Description: Tiendanube store admin origin
+    Default: https://carterasmujeresdelinaje.mitiendanube.com
+
+Resources:
+  # Evidence table — created outside this stack in slice 1b, referenced by name only
+
+  # Session storage (S3, encrypted)
+  SessionBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub mdl-session-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  # Shipment queue
+  ShipmentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mdl-shipments
+      VisibilityTimeout: 360
+      MessageRetentionPeriod: 1209600  # 14 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ShipmentDLQ.Arn
+        maxReceiveCount: 3
+
+  ShipmentDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mdl-shipments-dlq
+      MessageRetentionPeriod: 1209600
+
+  # Worker Lambda — creates shipments with Playwright + AgentCore
+  ShipmentWorker:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: mdl-shipment-worker
+      CodeUri: ../worker/
+      Handler: dist/index.handler
+      # ReservedConcurrentExecutions: 1 — account limit prevents this; concurrency is controlled by the DynamoDB lease
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: mdl-shipment-attempts
+        - S3FullAccessPolicy:
+            BucketName: !Ref SessionBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock-agentcore:CreateBrowser
+                - bedrock-agentcore:ListBrowsers
+                - bedrock-agentcore:GetBrowser
+                - bedrock-agentcore:DeleteBrowser
+                - bedrock-agentcore:StartBrowserSession
+                - bedrock-agentcore:ListBrowserSessions
+                - bedrock-agentcore:GetBrowserSession
+                - bedrock-agentcore:StopBrowserSession
+                - bedrock-agentcore:UpdateBrowserStream
+                - bedrock-agentcore:ConnectBrowserAutomationStream
+                - bedrock-agentcore:ConnectBrowserLiveViewStream
+              Resource: '*'
+      Events:
+        SQSEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ShipmentQueue.Arn
+            BatchSize: 1
+
+  # Ingest Lambda — receives messages from the dashboard
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: mdl-ingest
+      CodeUri: ../ingest/
+      Handler: dist/index.handler
+      Timeout: 30
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ShipmentQueue.QueueName
+        - DynamoDBCrudPolicy:
+            TableName: mdl-shipment-attempts
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            Path: /api/shipments
+            Method: POST
+
+Outputs:
+  SessionBucketName:
+    Value: !Ref SessionBucket
+  ShipmentQueueUrl:
+    Value: !Ref ShipmentQueue
+  WorkerFunctionName:
+    Value: !Ref ShipmentWorker

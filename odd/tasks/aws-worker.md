@@ -1,0 +1,65 @@
+# AWS worker — the deterministic shipment runner on Lambda
+
+Status: in progress. The Lambda/SQS/AgentCore path is proven end to end (session
+loaded from S3, admin panel reached, mock outcome written). This feature replaces
+the mock with the real deterministic executor and proves it with a dry run.
+
+## Specs
+
+S1. **The executor can drive an injected page.** `RunOptions` accepts an optional
+`page: Page`. `withPanel` uses it and neither opens nor closes a session; when
+`trace: false` is set it starts no tracing. Absent both, behavior is identical to
+today, including opening the prepared session.
+
+S2. **The worker runs the real journey.** It builds the request with
+`requestFromForm(form)` (the same function the page uses), computes/verifies
+the approval hash with the core approval functions, and calls `runCreate` or
+`runDryRun` with the AgentCore page. The result is written to DynamoDB as the
+outcome document; the attempt stays the pre-click record.
+
+S3. **A dry-run mode proves it without a shipment.** `MDL_WORKER_MODE=dry-run`
+runs `runDryRun`, stops before the create button, writes no `created` outcome,
+and logs where it stopped. The default (`create`) is unchanged.
+
+S4. **The click boundary is the SQS boundary.** A failure before the click marks
+the attempt `not-created`; a failure after it marks `unknown` and is consumed
+(no throw). A login redirect marks `session-expired`. None of the three is
+retried by SQS.
+
+S5. **Ingest computes the real approval hash.** It validates the form with
+`requestFromForm` and computes `computeAnyApprovalHash(request)`, not a hash of
+the raw JSON. An invalid form is a `400` with the field errors.
+
+S6. **No real shipment is created by tests.** Worker tests use an injected fake
+page. Any dry-run against the real panel is run by the parent with the operator's
+authorization and stops before the click.
+
+S7. **The deployed handler works.** `npm run build` produces `dist/index.cjs`
+with `exports.handler`, the SAM template points at `dist/index.handler`, and
+`bedrock-agentcore` is a production dependency (not an esbuild external).
+
+S8. **No scratch in the repository.** Test messages stay inside the test files.
+
+## Tasks
+
+| ID | Task | Specs | Route | State |
+|---|---|---|---|---|
+| W1 | Executor page injection + tests | S1, S6 | worker | pending |
+| W2 | Worker real journey + dry-run + outcome mapping | S2, S3, S4, S6, S7, S8 | worker | pending |
+| W3 | Ingest form validation and approval hash | S5 | worker | pending |
+| W4 | Real dry-run on AgentCore from Lambda, evidence in logs | S2, S3, S6 | inline | blocked on W1-W3 |
+| W5 | Real create with the operator's authorization | S2, S4 | inline | blocked on W4 and the operator |
+
+## Log
+
+L1 (verbatim, the operator's decision): "el dashboard ahce todo de 0 con next,
+shadcn y hono si necesitas back, empeza con la opcion B igual, worker directo"
+
+L2 (evidence): the spike proved the whole path. Lambda started an AgentCore
+browser session, loaded 68 cookies from S3, reached the Tiendanube admin panel
+(no login redirect, no headless challenge), and wrote a mock outcome in
+11.5 s (`docs/spikes/agentcore-browser.md`).
+
+L3 (decision): the placeholder is replaced by `src/executor`'s real journey via
+an injected page, not by a Lambda copy of the executor. Two copies of the
+form-filling logic would drift, and the drift would show up as a wrong shipment.

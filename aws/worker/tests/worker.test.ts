@@ -1,0 +1,467 @@
+/**
+ * W2: the worker drives the real executor on an injected page.
+ *
+ * Everything is offline: a fake page, a mocked executor and injected store
+ * writers. No AgentCore, S3, DynamoDB or browser is touched.
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { computeAnyApprovalHash } from '../../../src/cli/gates';
+import { parseMessage } from '../../../src/core/parse-message';
+import { PreClickAbortError, UnknownOutcomeError } from '../../../src/executor/errors';
+import { formFieldsFromRequest, formValuesFromFields } from '../../../src/ui/form';
+
+const worker = require('../src/index') as {
+  prepareShipment: (message: any) => { request: any; approvalHash: string };
+  modeFromEnv: () => 'create' | 'dry-run';
+  executeJourney: (message: any, page: any, options: any) => Promise<any>;
+  processMessage: (message: any, page: any, options?: any) => Promise<any>;
+};
+
+// The ingest module is loaded with in-memory AWS doubles so its duplicate
+// decision can be exercised here without a network call or a second package.
+let ingestQueryItems: any[] = [];
+const ingestSent: any[] = [];
+
+function loadIngest(): { handler: (event: any) => Promise<any> } {
+  const Module = require('node:module');
+
+  class SQSClient {
+    async send(command: any) {
+      ingestSent.push(command);
+      return {};
+    }
+  }
+  class SendMessageCommand {
+    input: any;
+    constructor(input: any) {
+      this.input = input;
+    }
+  }
+  class DynamoDBClient {}
+  class QueryCommand {
+    input: any;
+    constructor(input: any) {
+      this.input = input;
+    }
+  }
+
+  const ddb = { send: async () => ({ Items: ingestQueryItems }) };
+  const fakes: Record<string, unknown> = {
+    '@aws-sdk/client-sqs': { SQSClient, SendMessageCommand },
+    '@aws-sdk/client-dynamodb': { DynamoDBClient },
+    '@aws-sdk/lib-dynamodb': {
+      DynamoDBDocumentClient: { from: () => ddb },
+      QueryCommand,
+    },
+  };
+
+  const originalLoad = Module._load;
+  Module._load = function (request: string, parent: unknown, isMain: boolean) {
+    if (request in fakes) return fakes[request];
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    return require('../../ingest/src/index.ts');
+  } finally {
+    Module._load = originalLoad;
+  }
+}
+
+const ingest = loadIngest();
+
+// The message stays in this file (S8). Fictional data only.
+const MESSAGE = [
+  'MDL - Datos de envío',
+  '',
+  'Modalidad: domicilio',
+  '',
+  'Destino',
+  'Provincia: Ciudad Autónoma de Buenos Aires (CABA)',
+  'Código postal: 1901',
+  'Ciudad: Villa Ejemplo',
+  'Calle: Calle Falsa',
+  'Número: 742',
+  'Barrio: Villa Ejemplo',
+  '',
+  'Datos del destinatario',
+  'Nombre completo: juan perez',
+].join('\n');
+
+function buildMessage(overrides: Record<string, unknown> = {}): any {
+  const parsed = parseMessage(MESSAGE);
+  assert.ok(parsed.ok, 'the fictional message must parse');
+  const form = formValuesFromFields(formFieldsFromRequest(parsed.value));
+  return {
+    runId: 'run-w2-test',
+    messageHash: 'message-hash',
+    message: MESSAGE,
+    form,
+    modality: 'domicilio',
+    approvalHash: computeAnyApprovalHash(parsed.value),
+    ...overrides,
+  };
+}
+
+function fakePage(initialUrl = 'https://store.example/admin/apps/envionube/ar#/dashboard'): {
+  page: any;
+  gotos: string[];
+} {
+  let current = initialUrl;
+  const gotos: string[] = [];
+  const page = {
+    goto: async (target: string) => {
+      gotos.push(target);
+      current = target;
+      return null;
+    },
+    url: () => current,
+  };
+  return { page, gotos };
+}
+
+function fakeLogger(): { log: (...args: unknown[]) => void; error: (...args: unknown[]) => void; lines: string[] } {
+  const lines: string[] = [];
+  return {
+    lines,
+    log: (...args: unknown[]) => lines.push(args.join(' ')),
+    error: (...args: unknown[]) => lines.push(args.join(' ')),
+  };
+}
+
+const CREATED_RESULT = {
+  mode: 'create',
+  modality: 'domicilio',
+  startedAt: '2026-01-01T00:00:00.000Z',
+  finishedAt: '2026-01-01T00:00:01.234Z',
+  approvedPayloadHash: 'approved',
+  formPayloadHash: 'approved',
+  mismatches: [],
+  journey: { summary: { cards: [] } },
+  detailScreenshot: null,
+  reportPath: '/tmp/mdl-executor-run-w2-test/create-run.json',
+  durationMs: 1234,
+  outcome: 'created',
+  shipment: {
+    shipmentId: '#EM123',
+    buyButtonVisible: true,
+    buyCardText: 'Comprar etiqueta',
+    cards: [],
+  },
+  reconciliation: null,
+};
+
+const DRY_RUN_RESULT = {
+  mode: 'dry-run',
+  modality: 'domicilio',
+  startedAt: '2026-01-01T00:00:00.000Z',
+  finishedAt: '2026-01-01T00:00:01.000Z',
+  approvedPayloadHash: 'approved',
+  formPayloadHash: 'approved',
+  formMatchesApproval: true,
+  mismatches: [],
+  journey: {},
+  stoppedAt: 'summary',
+  createButtonPresent: true,
+  reportPath: '/tmp/mdl-executor-run-w2-test/dry-run.json',
+};
+
+const UNKNOWN_RESULT = {
+  ...CREATED_RESULT,
+  outcome: 'unknown',
+  shipment: null,
+  reconciliation: { matches: [], interpretation: 'one read, not a verdict' },
+};
+
+function fakeExecutor(overrides: {
+  create?: (options: any) => Promise<any>;
+  dryRun?: (options: any) => Promise<any>;
+} = {}): { executor: any; calls: { create: any[]; dryRun: any[] } } {
+  const calls = { create: [] as any[], dryRun: [] as any[] };
+  return {
+    calls,
+    executor: {
+      runCreate: async (options: any) => {
+        calls.create.push(options);
+        if (overrides.create) return overrides.create(options);
+        return CREATED_RESULT;
+      },
+      runDryRun: async (options: any) => {
+        calls.dryRun.push(options);
+        if (overrides.dryRun) return overrides.dryRun(options);
+        return DRY_RUN_RESULT;
+      },
+    },
+  };
+}
+
+function store() {
+  const attempts: any[] = [];
+  const outcomes: any[] = [];
+  const outcomeWrites: { outcome: any; options: any }[] = [];
+  return {
+    attempts,
+    outcomes,
+    outcomeWrites,
+    writeAttempt: async (_message: any, prepared: any) => {
+      attempts.push(prepared);
+    },
+    writeOutcome: async (_message: any, outcome: any, options: any) => {
+      outcomes.push(outcome);
+      outcomeWrites.push({ outcome, options });
+    },
+  };
+}
+
+function withEnv(name: string, value: string | undefined): () => void {
+  const previous = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  return () => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  };
+}
+
+test('default mode calls runCreate with the injected page, trace off and /tmp artifacts', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', undefined);
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const message = buildMessage();
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const writes = store();
+
+    const result = await worker.processMessage(message, fake.page, {
+      executor,
+      logger: fakeLogger(),
+      writeAttempt: writes.writeAttempt,
+      writeOutcome: writes.writeOutcome,
+    });
+
+    assert.equal(result.kind, 'created');
+    assert.equal(calls.create.length, 1);
+    assert.equal(calls.dryRun.length, 0);
+    assert.equal(calls.create[0].page, fake.page);
+    assert.equal(calls.create[0].trace, false);
+    assert.ok(calls.create[0].artifactsDir.startsWith('/tmp/'));
+    assert.equal(writes.attempts.length, 1, 'the pre-click attempt is written');
+    assert.equal(writes.outcomes.length, 1);
+    assert.equal(writes.outcomes[0].status, 'created');
+    assert.equal(writes.outcomes[0].shipmentId, '#EM123');
+    assert.equal(writes.outcomes[0].finishedAt, CREATED_RESULT.finishedAt);
+    assert.equal(writes.outcomes[0].durationMs, 1234);
+    assert.equal(writes.outcomes[0].reportPath, CREATED_RESULT.reportPath);
+    assert.equal(writes.outcomes[0].recordedBy, 'executor');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('dry-run mode calls runDryRun, logs the stop and writes no attempt or created outcome', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'dry-run');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const writes = store();
+    const logger = fakeLogger();
+
+    const result = await worker.processMessage(buildMessage(), fake.page, {
+      executor,
+      logger,
+      writeAttempt: writes.writeAttempt,
+      writeOutcome: writes.writeOutcome,
+    });
+
+    assert.equal(result.kind, 'dry-run');
+    assert.equal(calls.create.length, 0);
+    assert.equal(calls.dryRun.length, 1);
+    assert.equal(calls.dryRun[0].page, fake.page);
+    assert.equal(calls.dryRun[0].trace, false);
+    assert.equal(result.outcome, null, 'dry-run writes no outcome at all');
+    assert.equal(writes.attempts.length, 0, 'a dry-run leaves no unresolved attempt');
+    assert.equal(writes.outcomes.length, 0, 'a dry-run writes no created outcome');
+    assert.ok(
+      logger.lines.some((line) => line.includes('Dry run stopped at summary')),
+      `expected the stop to be logged, got: ${logger.lines.join(' | ')}`,
+    );
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a pre-click abort resolves as not-created and is consumed', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor({
+      create: async () => {
+        throw new PreClickAbortError('journey to the summary (screens 1-4)', 'panel drift', ['zipCode differs']);
+      },
+    });
+    const writes = store();
+
+    const result = await worker.processMessage(buildMessage(), fake.page, {
+      executor,
+      logger: fakeLogger(),
+      writeAttempt: writes.writeAttempt,
+      writeOutcome: writes.writeOutcome,
+    });
+
+    assert.equal(result.kind, 'not-created');
+    assert.equal(writes.outcomes.length, 1);
+    assert.equal(writes.outcomes[0].status, 'not-created');
+    assert.match(writes.outcomes[0].reason, /journey to the summary/);
+    assert.equal(writes.outcomes[0].recordedBy, 'executor');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a thrown post-click unknown is consumed without throwing', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor({
+      create: async () => {
+        throw new UnknownOutcomeError('unknown outcome after clicking "Crear envío"');
+      },
+    });
+    const writes = store();
+
+    const result = await worker.processMessage(buildMessage(), fake.page, {
+      executor,
+      logger: fakeLogger(),
+      writeAttempt: writes.writeAttempt,
+      writeOutcome: writes.writeOutcome,
+    });
+
+    assert.equal(result.kind, 'unknown');
+    assert.equal(writes.outcomes.length, 1);
+    assert.equal(writes.outcomes[0].status, 'unknown');
+    assert.equal(writes.outcomes[0].shipmentId, null);
+    assert.equal(writes.outcomes[0].recordedBy, 'executor');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('an unknown result from the executor is consumed without throwing', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor({ create: async () => UNKNOWN_RESULT });
+    const writes = store();
+
+    const result = await worker.processMessage(buildMessage(), fake.page, {
+      executor,
+      logger: fakeLogger(),
+      writeAttempt: writes.writeAttempt,
+      writeOutcome: writes.writeOutcome,
+    });
+
+    assert.equal(result.kind, 'unknown');
+    assert.equal(writes.outcomes[0].status, 'unknown');
+    assert.deepEqual(writes.outcomes[0].reconciliation, UNKNOWN_RESULT.reconciliation);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a login redirect marks session-expired without running the journey', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    fake.page.goto = async (target: string) => {
+      fake.gotos.push(target);
+      return null;
+    };
+    fake.page.url = () => 'https://store.example/auth/login?redirect=envionube';
+    const { executor, calls } = fakeExecutor();
+    const writes = store();
+
+    const result = await worker.processMessage(buildMessage(), fake.page, {
+      executor,
+      logger: fakeLogger(),
+      writeAttempt: writes.writeAttempt,
+      writeOutcome: writes.writeOutcome,
+    });
+
+    assert.equal(result.kind, 'session-expired');
+    assert.equal(calls.create.length, 0, 'the executor never touches an expired session');
+    assert.equal(writes.attempts.length, 1);
+    assert.equal(writes.outcomes.length, 1);
+    // The gate only accepts created/unknown/not-created. Session expiry is
+    // resolved as not-created and marked separately on the attempt item.
+    assert.equal(writes.outcomes[0].status, 'not-created');
+    assert.equal(writes.outcomes[0].reason, 'the store session redirected to login');
+    assert.equal('sessionExpired' in writes.outcomes[0], false, 'the marker is not an outcome field');
+    assert.equal(writes.outcomeWrites[0].options?.sessionExpired, true);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('ingest does not block a retry after a session-expired attempt', async () => {
+  ingestQueryItems = [
+    {
+      runId: 'run-expired',
+      status: 'attempted-unresolved',
+      outcome: {
+        status: 'not-created',
+        reason: 'the store session redirected to login',
+      },
+      sessionExpired: true,
+    },
+  ];
+  ingestSent.length = 0;
+
+  try {
+    const message = buildMessage();
+    const response = await ingest.handler({
+      httpMethod: 'POST',
+      body: JSON.stringify({
+        message: message.message,
+        form: message.form,
+        modality: message.modality,
+      }),
+    });
+
+    assert.equal(response.statusCode, 202);
+    assert.equal(ingestSent.length, 1, 'the retry is queued');
+  } finally {
+    ingestQueryItems = [];
+    ingestSent.length = 0;
+  }
+});
+
+test('an approval hash mismatch is refused before the page is touched', async () => {
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const message = buildMessage({ approvalHash: '0'.repeat(64) });
+
+    await assert.rejects(
+      worker.executeJourney(message, fake.page, { executor, logger: fakeLogger() }),
+      /approval hash does not match/,
+    );
+    assert.equal(fake.gotos.length, 0, 'the panel is not opened');
+    assert.equal(calls.create.length, 0);
+    assert.equal(calls.dryRun.length, 0);
+  } finally {
+    restoreOrigin();
+  }
+});

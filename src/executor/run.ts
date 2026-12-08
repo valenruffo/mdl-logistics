@@ -72,6 +72,18 @@ export interface RunOptions {
   approvedPayloadHash: string;
   /** Defaults to `artifacts/executor-<timestamp>`. */
   artifactsDir?: string;
+  /**
+   * An already-open page to drive (the AgentCore browser in the AWS worker).
+   * When present, the executor neither opens nor closes a session; it only uses
+   * the page. Absent, the prepared session is opened exactly as before.
+   */
+  page?: Page;
+  /**
+   * Whether to record a Playwright trace. Defaults to `true`. `false` starts no
+   * tracing and skips the trace stop, which is what an injected remote page
+   * needs when the caller owns its lifecycle.
+   */
+  trace?: boolean;
 }
 
 export interface JourneyReadback {
@@ -156,23 +168,61 @@ function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
-/** Opens the prepared session, records a trace, and always writes artifacts on failure. */
-async function withPanel<T>(artifactsDir: string | undefined, job: (context: RunContext) => Promise<T>): Promise<T> {
-  const dir = artifactsDir ?? `artifacts/executor-${stamp()}`;
+/**
+ * The session decision for one run: either drive a caller-owned page, or open
+ * the prepared session. Kept pure so the injected-page contract is testable
+ * without launching a browser.
+ */
+export interface PanelSessionPlan {
+  /** The injected page, or `null` when the executor must open its own session. */
+  page: Page | null;
+  /** `false` starts no tracing and skips the trace stop. */
+  trace: boolean;
+  /** True only when this run opens — and therefore closes — the session. */
+  ownsSession: boolean;
+}
+
+export function planPanelSession(input: Pick<RunOptions, 'page' | 'trace'>): PanelSessionPlan {
+  const page = input.page ?? null;
+  return {
+    page,
+    trace: input.trace ?? true,
+    ownsSession: page === null,
+  };
+}
+
+/**
+ * Opens the prepared session unless a page was injected, records a trace when
+ * enabled, and always writes artifacts on failure. An injected page is used as
+ * given: this function never opens or closes a session for it.
+ */
+export async function withPanel<T>(
+  options: Pick<RunOptions, 'artifactsDir' | 'page' | 'trace'>,
+  job: (context: RunContext) => Promise<T>,
+): Promise<T> {
+  const dir = options.artifactsDir ?? `artifacts/executor-${stamp()}`;
   await mkdir(dir, { recursive: true });
   const tracePath = `${dir}/trace.zip`;
+  const plan = planPanelSession(options);
 
   // Opening the session is pre-click by definition (R10): without a session the
   // click cannot happen, so a session failure cannot have created a shipment.
-  const session = await openSession().catch((error: unknown) => {
-    throw asPreClickAbort('session open', error);
-  });
-  const page = session.page;
+  // An injected page already has a session; its owner closes it, not us.
+  let session: Awaited<ReturnType<typeof openSession>> | null = null;
+  let page = plan.page;
+  if (page === null) {
+    session = await openSession().catch((error: unknown) => {
+      throw asPreClickAbort('session open', error);
+    });
+    page = session.page;
+  }
   let tracing = false;
 
   try {
-    await page.context().tracing.start({ screenshots: true, snapshots: true });
-    tracing = true;
+    if (plan.trace) {
+      await page.context().tracing.start({ screenshots: true, snapshots: true });
+      tracing = true;
+    }
     const panel = new EnvioNube(page);
     // Locating the admin frame is still pre-click: nothing can be clicked yet.
     await panel.requireFrame().catch((error: unknown) => {
@@ -192,9 +242,11 @@ async function withPanel<T>(artifactsDir: string | undefined, job: (context: Run
         // A missing trace must not mask the run's own result.
       });
     }
-    await session.close().catch(() => {
-      // Closing is best-effort; the profile stays usable either way.
-    });
+    if (session !== null) {
+      await session.close().catch(() => {
+        // Closing is best-effort; the profile stays usable either way.
+      });
+    }
   }
 }
 
@@ -333,7 +385,7 @@ export async function runDryRun(input: RunOptions): Promise<DryRunResult> {
 async function runDomicilioDryRun(input: RunOptions, request: ShipmentRequest): Promise<DryRunResult> {
   const startedAt = new Date().toISOString();
 
-  return withPanel(input.artifactsDir, async ({ panel, artifactsDir }) => {
+  return withPanel(input, async ({ panel, artifactsDir }) => {
     const journey = await walkToSummary(panel, request);
 
     const formPayload: ApprovalPayload = approvalPayloadFromReadback(journey);
@@ -377,7 +429,7 @@ export async function runCreate(input: RunOptions): Promise<CreateRunResult> {
 async function runDomicilioCreate(input: RunOptions, request: ShipmentRequest): Promise<CreateRunResult> {
   const startedAt = new Date().toISOString();
 
-  return withPanel(input.artifactsDir, async ({ panel, artifactsDir }) => {
+  return withPanel(input, async ({ panel, artifactsDir }) => {
     // Everything up to `panel.createShipment` is pre-click (R10): the click is
     // the only action that can create a shipment, so an abort during the walk
     // or in the payload check cannot have created one and is classified as a
@@ -674,7 +726,7 @@ export async function sucursalDryRunAgainst(
 
 async function runSucursalDryRun(input: RunOptions): Promise<DryRunResult> {
   const request = input.request as SucursalShipmentRequest; // the dispatcher guarantees this
-  return withPanel(input.artifactsDir, ({ panel, artifactsDir }) =>
+  return withPanel(input, ({ panel, artifactsDir }) =>
     sucursalDryRunAgainst(panel, request, input.approvedPayloadHash, artifactsDir),
   );
 }
@@ -777,7 +829,7 @@ export async function sucursalCreateAgainst(
 
 async function runSucursalCreate(input: RunOptions): Promise<CreateRunResult> {
   const request = input.request as SucursalShipmentRequest; // the dispatcher guarantees this
-  return withPanel(input.artifactsDir, ({ panel, artifactsDir }) =>
+  return withPanel(input, ({ panel, artifactsDir }) =>
     sucursalCreateAgainst(panel, request, input.approvedPayloadHash, artifactsDir),
   );
 }
