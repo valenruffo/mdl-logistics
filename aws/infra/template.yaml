@@ -64,6 +64,9 @@ Resources:
       FunctionName: mdl-shipment-worker
       CodeUri: ../worker/
       Handler: dist/index.handler
+      Environment:
+        Variables:
+          MDL_WORKER_MODE: create
       # ReservedConcurrentExecutions: 1 — account limit prevents this; concurrency is controlled by the DynamoDB lease
       Policies:
         - DynamoDBCrudPolicy:

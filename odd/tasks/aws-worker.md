@@ -130,3 +130,8 @@ label. Whitespace normalization, the 2,000-char cap, and `null` on empty are
 unchanged. The shared helper fixes both the `readSummary()` cards and the
 `readDetail()` `Datos del envío` card; no click, gate, or journey behavior
 changed.
+
+L13 (IaC durability): the operator authorized `create`. No test shipment was
+enqueued. `MDL_WORKER_MODE=create` is now explicit on `ShipmentWorker` in
+`aws/infra/template.yaml`, merged with the Globals environment, so future SAM
+deploys do not reset the live worker mode.
