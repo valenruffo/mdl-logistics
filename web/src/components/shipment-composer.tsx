@@ -22,11 +22,16 @@ import type { EnqueueResponse } from "@/types";
 
 type ValuesByModality = Record<MessageModality, Record<string, string>>;
 
-interface Submission {
-  kind: "idle" | "ok" | "error";
-  message: string;
-  runId?: string;
-  state?: string;
+interface EnqueueSuccess {
+  runId: string;
+  modality: MessageModality;
+  createdAt: string;
+}
+
+interface ShipmentComposerProps {
+  onEnqueueStart?: (modality: MessageModality) => string;
+  onEnqueueSuccess?: (tempId: string, result: EnqueueSuccess) => void;
+  onEnqueueFailure?: (tempId: string, message: string) => void;
 }
 
 function valuesOf(fields: readonly FormField[]): Record<string, string> {
@@ -45,7 +50,11 @@ function groupFields(fields: readonly FormField[]): Map<string, FormField[]> {
   return groups;
 }
 
-export function ShipmentComposer() {
+export function ShipmentComposer({
+  onEnqueueStart,
+  onEnqueueSuccess,
+  onEnqueueFailure,
+}: ShipmentComposerProps) {
   const [message, setMessage] = useState("");
   const [view, setView] = useState<MessageView | null>(null);
   const [parsedMessage, setParsedMessage] = useState<string | null>(null);
@@ -53,10 +62,13 @@ export function ShipmentComposer() {
   const [valuesByModality, setValuesByModality] = useState<ValuesByModality | null>(null);
   const [analysisPending, startAnalysis] = useTransition();
   const [enqueuePending, setEnqueuePending] = useState(false);
-  const [submission, setSubmission] = useState<Submission>({ kind: "idle", message: "" });
+  const [validationMessage, setValidationMessage] = useState<string | null>(null);
 
   const parsedView = view?.status === "parsed" ? view : null;
-  const currentFields = parsedView?.fieldsByModalidad[modalidad] ?? [];
+  const currentFields = useMemo(
+    () => parsedView?.fieldsByModalidad[modalidad] ?? [],
+    [parsedView, modalidad],
+  );
   const currentValues = valuesByModality?.[modalidad] ?? {};
   const groups = useMemo(() => groupFields(currentFields), [currentFields]);
   const messageIsParsed = parsedMessage === message && parsedView !== null;
@@ -77,7 +89,7 @@ export function ShipmentComposer() {
   }
 
   function analyze() {
-    setSubmission({ kind: "idle", message: "" });
+    setValidationMessage(null);
     startAnalysis(async () => {
       const result = await parseShipmentMessage(message);
       applyAnalysis(result, message);
@@ -88,9 +100,6 @@ export function ShipmentComposer() {
   // reaches for Encolar. The explicit Analizar button remains for immediacy.
   useEffect(() => {
     if (message.trim() === "") {
-      setView(null);
-      setParsedMessage(null);
-      setValuesByModality(null);
       return;
     }
 
@@ -106,8 +115,6 @@ export function ShipmentComposer() {
       active = false;
       window.clearTimeout(timer);
     };
-    // `startAnalysis` is stable; the message is the only parse input.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [message]);
 
   function changeModality(next: MessageModality) {
@@ -119,7 +126,7 @@ export function ShipmentComposer() {
         sucursal: { ...current.sucursal, modalidad: "sucursal" },
       };
     });
-    setSubmission({ kind: "idle", message: "" });
+    setValidationMessage(null);
   }
 
   function changeField(key: string, value: string) {
@@ -134,15 +141,14 @@ export function ShipmentComposer() {
 
   async function enqueue() {
     if (!messageIsParsed || valuesByModality === null) {
-      setSubmission({
-        kind: "error",
-        message: "Analizá el mensaje actual antes de encolar.",
-      });
+      setValidationMessage("Analizá el mensaje actual antes de encolar.");
       return;
     }
 
+    const createdAt = new Date().toISOString();
+    const tempId = onEnqueueStart?.(modalidad);
     setEnqueuePending(true);
-    setSubmission({ kind: "idle", message: "" });
+    setValidationMessage(null);
     try {
       const form = { ...valuesByModality[modalidad], modalidad };
       const response = await fetch("/api/shipments", {
@@ -155,33 +161,40 @@ export function ShipmentComposer() {
         | { reason?: string; error?: string; errors?: { field: string; message: string }[] };
 
       if (response.status === 202 && "runId" in body) {
-        setSubmission({
-          kind: "ok",
-          message: "Corrida encolada.",
-          runId: body.runId,
-          state: body.state,
-        });
-      } else if (response.status === 409) {
-        setSubmission({
-          kind: "error",
-          message: "reason" in body && body.reason ? body.reason : "El mensaje ya tiene una corrida abierta.",
-        });
+        if (tempId !== undefined) {
+          onEnqueueSuccess?.(tempId, {
+            runId: body.runId,
+            modality: modalidad,
+            createdAt,
+          });
+        }
+        return;
+      }
+
+      let failureMessage: string;
+      if (response.status === 409) {
+        failureMessage =
+          "reason" in body && body.reason
+            ? body.reason
+            : "El mensaje ya tiene una corrida abierta.";
       } else if ("errors" in body && Array.isArray(body.errors) && body.errors.length > 0) {
-        setSubmission({
-          kind: "error",
-          message: body.errors.map((issue) => `${issue.field}: ${issue.message}`).join(" · "),
-        });
+        failureMessage = body.errors
+          .map((issue) => `${issue.field}: ${issue.message}`)
+          .join(" · ");
       } else {
-        setSubmission({
-          kind: "error",
-          message:
-            ("reason" in body && body.reason) ||
-            ("error" in body && body.error) ||
-            "No se pudo encolar la corrida.",
-        });
+        failureMessage =
+          ("reason" in body && body.reason) ||
+          ("error" in body && body.error) ||
+          "No se pudo encolar la corrida.";
+      }
+
+      if (tempId !== undefined) {
+        onEnqueueFailure?.(tempId, failureMessage);
       }
     } catch {
-      setSubmission({ kind: "error", message: "No se pudo contactar al servidor." });
+      if (tempId !== undefined) {
+        onEnqueueFailure?.(tempId, "No se pudo contactar al servidor.");
+      }
     } finally {
       setEnqueuePending(false);
     }
@@ -200,8 +213,14 @@ export function ShipmentComposer() {
             placeholder="Pegá el mensaje del pedido"
             value={message}
             onChange={(event) => {
-              setMessage(event.target.value);
-              setSubmission({ kind: "idle", message: "" });
+              const nextMessage = event.target.value;
+              setMessage(nextMessage);
+              setValidationMessage(null);
+              if (nextMessage.trim() === "") {
+                setView(null);
+                setParsedMessage(null);
+                setValuesByModality(null);
+              }
             }}
           />
           <div className="flex flex-wrap items-center gap-3">
@@ -223,6 +242,11 @@ export function ShipmentComposer() {
             {parsedMessage !== null && parsedMessage !== message ? (
               <span className="text-sm text-amber-700">
                 El mensaje cambió: analizalo de nuevo.
+              </span>
+            ) : null}
+            {validationMessage !== null ? (
+              <span className="text-sm text-red-700" role="alert">
+                {validationMessage}
               </span>
             ) : null}
           </div>
@@ -372,27 +396,6 @@ export function ShipmentComposer() {
                 </div>
               </section>
             ))}
-          </CardContent>
-        </Card>
-      ) : null}
-
-      {submission.kind !== "idle" ? (
-        <Card
-          className={
-            submission.kind === "ok"
-              ? "border-green-300 bg-green-50"
-              : "border-red-300 bg-red-50"
-          }
-        >
-          <CardContent className="flex flex-col gap-1 pt-4 text-sm">
-            <p className={submission.kind === "ok" ? "text-green-900" : "text-red-900"}>
-              {submission.message}
-            </p>
-            {submission.runId ? (
-              <p className="font-mono text-xs">
-                run: {submission.runId} · estado: {submission.state}
-              </p>
-            ) : null}
           </CardContent>
         </Card>
       ) : null}

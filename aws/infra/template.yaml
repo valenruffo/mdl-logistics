@@ -13,6 +13,7 @@ Globals:
         MDL_STORE_ORIGIN: !Ref StoreOrigin
         MDL_SESSION_BUCKET: !Ref SessionBucket
         MDL_RUN_STORE_TABLE: mdl-shipment-attempts
+        MDL_QUEUE_TABLE: !Ref QueueTable
 
 Parameters:
   StoreOrigin:
@@ -39,6 +40,25 @@ Resources:
         RestrictPublicBuckets: true
       VersioningConfiguration:
         Status: Enabled
+
+  # Dashboard queue-status read model. Retained because the dashboard's
+  # recent-run view should survive stack updates; it is not a safety record.
+  QueueTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: mdl-dashboard-queue
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: runId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: runId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
 
   # Shipment queue
   ShipmentQueue:
@@ -71,6 +91,8 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: mdl-shipment-attempts
+        - DynamoDBCrudPolicy:
+            TableName: !Ref QueueTable
         - S3FullAccessPolicy:
             BucketName: !Ref SessionBucket
         - Statement:
@@ -175,6 +197,9 @@ Outputs:
     Value: !Ref SessionBucket
   ShipmentQueueUrl:
     Value: !Ref ShipmentQueue
+  QueueTableName:
+    Description: Dashboard queue-status table
+    Value: !Ref QueueTable
   WorkerFunctionName:
     Value: !Ref ShipmentWorker
   UserPoolId:

@@ -16,6 +16,7 @@ applications:
             - printf 'COGNITO_CLIENT_SECRET=%s\n' "$COGNITO_CLIENT_SECRET" >> .env.production
             - printf 'COGNITO_ISSUER=%s\n' "$COGNITO_ISSUER" >> .env.production
             - printf 'MDL_RUN_STORE_TABLE=%s\n' "$MDL_RUN_STORE_TABLE" >> .env.production
+            - printf 'MDL_QUEUE_TABLE=%s\n' "$MDL_QUEUE_TABLE" >> .env.production
             - printf 'MDL_SHIPMENT_QUEUE_URL=%s\n' "$MDL_SHIPMENT_QUEUE_URL" >> .env.production
             - printf 'MDL_SESSION_BUCKET=%s\n' "$MDL_SESSION_BUCKET" >> .env.production
             - printf 'MDL_DUPLICATE_WINDOW_HOURS=%s\n' "$MDL_DUPLICATE_WINDOW_HOURS" >> .env.production
@@ -37,6 +38,7 @@ applications:
       #
       #   AWS_REGION
       #   MDL_RUN_STORE_TABLE
+      #   MDL_QUEUE_TABLE
       #   MDL_SHIPMENT_QUEUE_URL
       #   MDL_SESSION_BUCKET
       #   COGNITO_CLIENT_ID

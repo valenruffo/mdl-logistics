@@ -16,6 +16,12 @@ import {
   type ExistingRun,
 } from '../../../src/cli/gates';
 import { dynamoRunStore } from '../../../src/cli/dynamoRunStore';
+import {
+  createQueueStore,
+  type QueueEntryPatch,
+  type QueueStore,
+} from '../../../src/cli/queueStore';
+import { QUEUE_STATUS, shortQueueDetail } from '../../../src/core/queue';
 import type { ApprovalRunRecord, RunOutcomeRecord } from '../../../src/cli/runRecord';
 import { CARRIER_NAME } from '../../../src/core/carrier';
 import type { AnyShipmentRequest } from '../../../src/core/types';
@@ -29,6 +35,7 @@ import { runCreate, runDryRun, type CreateRunResult, type DryRunResult } from '.
 const STORE_ORIGIN = process.env.MDL_STORE_ORIGIN;
 const SESSION_BUCKET = process.env.MDL_SESSION_BUCKET!;
 const TABLE_NAME = process.env.MDL_RUN_STORE_TABLE!;
+const QUEUE_TABLE_NAME = (process.env.MDL_QUEUE_TABLE ?? '').trim();
 const REGION = process.env.AWS_REGION || 'us-east-2';
 const BROWSER_ID = process.env.MDL_BROWSER_ID || 'mdl_worker-M6VPsSrYYS';
 
@@ -37,6 +44,19 @@ const s3 = new S3Client({ region: REGION });
 // The store's open-attempt reservation is the authority that stops two
 // concurrent submissions of one message from both reaching the create click.
 const runStore = dynamoRunStore({ tableName: TABLE_NAME });
+// Queue status is a best-effort read model. No table configured means every
+// queue write is a no-op; it can never gate or alter a shipment.
+let queueStore: QueueStore | null = null;
+if (QUEUE_TABLE_NAME !== '') {
+  try {
+    queueStore = createQueueStore({ tableName: QUEUE_TABLE_NAME, region: REGION });
+  } catch (error) {
+    // The optional read model cannot be allowed to stop the shipment handler.
+    console.error('Queue store initialization failed', {
+      error: error instanceof Error ? error.name : 'Error',
+    });
+  }
+}
 
 interface ShipmentMessage {
   runId: string;
@@ -138,12 +158,114 @@ interface WorkerRunOptions {
   /** The configured duplicate window; defaults to `MDL_DUPLICATE_WINDOW_HOURS`. */
   windowHours?: 0 | 24 | 48;
   now?: () => number;
+  /** Queue-status read model. `null` disables it; absent uses the env table. */
+  queueStore?: QueueStore | null;
+  /** Test seam for the AgentCore/Playwright session owner. */
+  openPage?: <T>(job: (page: Page) => Promise<T>) => Promise<T>;
 }
 
 const defaultExecutor: Executor = { runCreate, runDryRun };
 
 function modeFromEnv(): WorkerMode {
   return process.env.MDL_WORKER_MODE === 'dry-run' ? 'dry-run' : 'create';
+}
+
+type WorkerLogger = Pick<Console, 'log' | 'error'>;
+
+function queueStoreFor(options: WorkerRunOptions): QueueStore | null {
+  return options.queueStore === undefined ? queueStore : options.queueStore;
+}
+
+/** Queue logs carry only the run id and the error's safe name. */
+function safeQueueErrorName(error: unknown): string {
+  if (error instanceof Error && error.name !== '') return error.name;
+  if (typeof error === 'object' && error !== null && 'name' in error) {
+    const name = (error as { name?: unknown }).name;
+    if (typeof name === 'string' && name !== '') return name;
+  }
+  return 'Error';
+}
+
+/** A queue write is never allowed to alter the shipment path. */
+async function markQueueStatus(
+  store: QueueStore | null,
+  runId: string,
+  patch: QueueEntryPatch,
+  logger: WorkerLogger,
+): Promise<void> {
+  if (store === null) return;
+  try {
+    await store.update(runId, patch);
+  } catch (error) {
+    logger.error(`Queue status update failed (run ${runId})`, {
+      runId,
+      error: safeQueueErrorName(error),
+    });
+  }
+}
+
+// processPreparedMessage marks an error before rethrowing, and the handler
+// sees the same error. Mark once per (error, run) so both paths are safe.
+const queueErrorMarks = new WeakMap<object, Set<string>>();
+
+async function markQueueErrorOnce(
+  store: QueueStore | null,
+  runId: string,
+  detail: string,
+  error: unknown,
+  logger: WorkerLogger,
+): Promise<void> {
+  if ((typeof error === 'object' && error !== null) || typeof error === 'function') {
+    const key = error as object;
+    const runs = queueErrorMarks.get(key);
+    if (runs?.has(runId) === true) return;
+    if (runs === undefined) queueErrorMarks.set(key, new Set([runId]));
+    else runs.add(runId);
+  }
+
+  await markQueueStatus(
+    store,
+    runId,
+    { status: QUEUE_STATUS.ERROR, detail: shortQueueDetail(detail) },
+    logger,
+  );
+}
+
+/** Projects a completed journey onto the dashboard's closed read model. */
+async function markQueueJourney(
+  store: QueueStore | null,
+  runId: string,
+  result: JourneyResult,
+  logger: WorkerLogger,
+): Promise<void> {
+  let patch: QueueEntryPatch;
+  switch (result.kind) {
+    case 'created':
+      patch = {
+        status: QUEUE_STATUS.CREATED,
+        shipmentId: result.outcome.shipmentId,
+      };
+      break;
+    case 'unknown':
+      patch = { status: QUEUE_STATUS.UNKNOWN };
+      break;
+    case 'not-created':
+      patch = {
+        status: QUEUE_STATUS.NOT_CREATED,
+        detail: shortQueueDetail(result.outcome.reason) ?? 'not created before the click',
+      };
+      break;
+    case 'session-expired':
+      patch = {
+        status: QUEUE_STATUS.SESSION_EXPIRED,
+        detail: shortQueueDetail(result.outcome.reason) ?? 'store session redirected to login',
+      };
+      break;
+    case 'dry-run':
+      patch = { status: QUEUE_STATUS.DRY_RUN };
+      break;
+  }
+  await markQueueStatus(store, runId, patch, logger);
 }
 
 function safeRunId(runId: string): string {
@@ -601,12 +723,8 @@ async function executeJourney(
   return executePreparedJourney(prepareShipment(message), message, page, options);
 }
 
-/**
- * Runs one message and persists its outcome. A dry run writes neither an
- * attempt nor a `created` outcome: there is no click to protect, and leaving an
- * unresolved attempt would block the real create that follows it.
- */
-async function runPreparedMessage(
+/** Executes after `running` was written; the outcome projection is best-effort. */
+async function executeAndRecordAfterRunning(
   prepared: PreparedShipment,
   message: ShipmentMessage,
   page: Page,
@@ -614,7 +732,24 @@ async function runPreparedMessage(
 ): Promise<JourneyResult> {
   const logger = options.logger ?? console;
   const writeOutcomeFn = options.writeOutcome ?? writeOutcome;
-  const result = await executePreparedJourney(prepared, message, page, options);
+
+  let result: JourneyResult;
+  try {
+    result = await executePreparedJourney(prepared, message, page, options);
+  } catch (error) {
+    // This path is retried by SQS only while no outcome exists. Queue status is
+    // best-effort and must not turn into a second failure.
+    await markQueueErrorOnce(
+      queueStoreFor(options),
+      message.runId,
+      'pre-outcome failure',
+      error,
+      logger,
+    );
+    throw error;
+  }
+
+  await markQueueJourney(queueStoreFor(options), message.runId, result, logger);
 
   if (result.kind !== 'dry-run' && result.outcome !== null) {
     try {
@@ -633,6 +768,76 @@ async function runPreparedMessage(
 }
 
 /**
+ * Runs one message and persists its outcome. A dry run writes neither an
+ * attempt nor a `created` outcome: there is no click to protect, and leaving an
+ * unresolved attempt would block the real create that follows it.
+ */
+async function runPreparedMessage(
+  prepared: PreparedShipment,
+  message: ShipmentMessage,
+  page: Page,
+  options: WorkerRunOptions = {},
+): Promise<JourneyResult> {
+  const logger = options.logger ?? console;
+  await markQueueStatus(
+    queueStoreFor(options),
+    message.runId,
+    { status: QUEUE_STATUS.RUNNING },
+    logger,
+  );
+  return executeAndRecordAfterRunning(prepared, message, page, options);
+}
+
+/** The gate/attempt section of processPreparedMessage, after `running`. */
+async function processPreparedMessageAfterRunning(
+  prepared: PreparedShipment,
+  message: ShipmentMessage,
+  page: Page,
+  options: WorkerRunOptions = {},
+): Promise<JourneyResult> {
+  const logger = options.logger ?? console;
+  const queue = queueStoreFor(options);
+  const mode = options.mode ?? modeFromEnv();
+
+  try {
+    if (mode === 'create') {
+      // The open sentinel is a concurrency mutex, not the duplicate rule. Apply
+      // the configured window against the durable records before writing the
+      // attempt and before the journey can click. A refusal is consumed by the
+      // handler; no attempt is written and no click happens.
+      const windowHours = options.windowHours ?? readDuplicateWindowHours();
+      const loadRecords = options.loadRecords ?? (() => runStore.loadAll());
+      const records = await loadRecords();
+      assertNoBlockingPriorAttempt(records, message.messageHash, windowHours);
+
+      const writeAttemptFn = options.writeAttempt ?? writeAttempt;
+      await writeAttemptFn(message, prepared);
+    }
+  } catch (error) {
+    if (isDuplicateWindowRefusal(error)) {
+      await markQueueStatus(
+        queue,
+        message.runId,
+        { status: QUEUE_STATUS.REFUSED, detail: 'duplicate-window refusal' },
+        logger,
+      );
+    } else if (isDuplicateReservation(error)) {
+      await markQueueStatus(
+        queue,
+        message.runId,
+        { status: QUEUE_STATUS.REFUSED, detail: 'duplicate reservation' },
+        logger,
+      );
+    } else {
+      await markQueueErrorOnce(queue, message.runId, 'pre-outcome failure', error, logger);
+    }
+    throw error;
+  }
+
+  return executeAndRecordAfterRunning(prepared, message, page, { ...options, mode });
+}
+
+/**
  * Writes the pre-click attempt before the panel is touched, then runs the
  * journey and records its outcome. Dry-run writes neither an attempt nor an
  * outcome: there is no click to protect, and an unresolved attempt would block
@@ -644,21 +849,14 @@ async function processPreparedMessage(
   page: Page,
   options: WorkerRunOptions = {},
 ): Promise<JourneyResult> {
-  const mode = options.mode ?? modeFromEnv();
-  if (mode === 'create') {
-    // The open sentinel is a concurrency mutex, not the duplicate rule. Apply
-    // the configured window against the durable records before writing the
-    // attempt and before the journey can click. A refusal is consumed by the
-    // handler; no attempt is written and no click happens.
-    const windowHours = options.windowHours ?? readDuplicateWindowHours();
-    const loadRecords = options.loadRecords ?? (() => runStore.loadAll());
-    const records = await loadRecords();
-    assertNoBlockingPriorAttempt(records, message.messageHash, windowHours);
-
-    const writeAttemptFn = options.writeAttempt ?? writeAttempt;
-    await writeAttemptFn(message, prepared);
-  }
-  return runPreparedMessage(prepared, message, page, { ...options, mode });
+  const logger = options.logger ?? console;
+  await markQueueStatus(
+    queueStoreFor(options),
+    message.runId,
+    { status: QUEUE_STATUS.RUNNING },
+    logger,
+  );
+  return processPreparedMessageAfterRunning(prepared, message, page, options);
 }
 
 /** Convenience entry point for tests: validate, write the attempt, then run. */
@@ -670,20 +868,34 @@ async function processMessage(
   return processPreparedMessage(prepareShipment(message), message, page, options);
 }
 
-async function handler(event: SQSEvent): Promise<void> {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function handler(event: SQSEvent, options: WorkerRunOptions = {}): Promise<void> {
+  const logger = options.logger ?? console;
+  const queue = queueStoreFor(options);
+  const openPage = options.openPage ?? withAgentCorePage;
   console.log('Received', event.Records.length, 'messages');
 
   for (const record of event.Records) {
-    let message: ShipmentMessage;
+    let parsed: unknown;
     try {
-      message = JSON.parse(record.body);
+      parsed = JSON.parse(record.body);
     } catch (error) {
       console.error('Discarding an unreadable SQS message:', messageOf(error));
       continue;
     }
 
+    // Without a runId there is nothing the queue read model can identify.
+    if (!isRecord(parsed) || typeof parsed['runId'] !== 'string' || parsed['runId'].trim() === '') {
+      console.error('Discarding an SQS message without a usable runId');
+      continue;
+    }
+    const message = parsed as unknown as ShipmentMessage;
+
     console.log('Processing run:', message.runId);
-    const mode = modeFromEnv();
+    const mode = options.mode ?? modeFromEnv();
 
     // Validation and the approval hash are checked before a browser or panel is
     // touched. A mismatch is a permanent refusal, not an SQS retry.
@@ -695,9 +907,22 @@ async function handler(event: SQSEvent): Promise<void> {
       continue;
     }
 
+    // The queue is a best-effort read model. `running` is deliberately written
+    // before the AgentCore session exists, and a failure cannot stop the run.
+    await markQueueStatus(
+      queue,
+      message.runId,
+      { status: QUEUE_STATUS.RUNNING },
+      logger,
+    );
+
     try {
-      await withAgentCorePage(async (page) => {
-        const result = await processPreparedMessage(prepared, message, page, { mode });
+      await openPage(async (page) => {
+        const result = await processPreparedMessageAfterRunning(prepared, message, page, {
+          ...options,
+          mode,
+          queueStore: queue,
+        });
         if (result.kind === 'unknown') {
           console.log('Marked as unknown (no SQS redelivery)');
         } else if (result.kind === 'not-created') {
@@ -722,6 +947,7 @@ async function handler(event: SQSEvent): Promise<void> {
       }
       // Only failures before an outcome could exist reach here (session/browser
       // setup or the attempt write). They are safe to retry.
+      await markQueueErrorOnce(queue, message.runId, 'pre-outcome failure', error, logger);
       console.error('Shipment failed before an outcome was written:', error);
       throw error;
     }

@@ -301,3 +301,34 @@ Verification: `npx eslint src/server/session-login.ts
 src/server/session-login.test.ts` in `web/` passed; `npm test` in `web/`
 passed 32/32; `npm run build` in `web/` passed (Next 16.5.1, TypeScript and
 all routes). No AWS call was made and no commit was created.
+
+L10 (D3 follow-up, UI + evidence): the authenticated app shell now uses a
+left admin sidebar (`MDL · Envíos`, Encolar/Corridas/Sesión and Salir at the
+bottom) with a compact horizontal top nav on mobile; unauthenticated pages
+keep the centered sign-in layout and the old top navbar is gone. Encolar is a
+client page with `lg:grid-cols-[minmax(0,1fr)_360px]`: the long composer stays
+left and the sticky `Cola` panel stays right (below the form on mobile), so
+the result no longer follows the form.
+
+`queue-types.ts` defines the queue contract and local pending items.
+`ShipmentComposer` reports start/success/failure through optional callbacks,
+keeps the existing parse/form behavior and per-request pending state, and no
+longer renders a success/error card below the long form. The page owns local
+submitting/enqueued/error rows with `crypto.randomUUID()` ids, immediate
+feedback, dismissal, and replacement by server rows once the run id appears.
+`QueuePanel` polls `/api/queue` every 2 s with an in-flight guard, merges local
+and server rows newest-first, maps every queue status (including the running
+pulse and local Encolando…/Error states), shows run id/time/shipment/short
+detail, and scrolls within a bounded height. It uses no localStorage and no
+shipment message or recipient field.
+
+No UI test runner or UI test file is configured in the delegated surfaces, so
+validation is lint plus the existing offline suite and production build.
+Verification: `npx eslint src/app/layout.tsx src/app/page.tsx
+src/components/sidebar-nav.tsx src/components/queue-panel.tsx
+src/components/queue-types.ts src/components/shipment-composer.tsx` in `web/`
+passed; `npm test` passed 38/38. `npm run build` compiled successfully and
+then stopped in TypeScript on `web/src/server/api.test.ts:46` (the concurrently
+added queue test harness casts an object without `store` to `QueueHarness`);
+that server test is outside this task's allowed edit surfaces. No AWS call was
+made and no commit was created.

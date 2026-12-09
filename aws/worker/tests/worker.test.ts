@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { computeAnyApprovalHash, GateRefused } from '../../../src/cli/gates';
+import type { QueueEntryPatch, QueueStore } from '../../../src/cli/queueStore';
+import type { QueueEntry } from '../../../src/core/queue';
 import { parseMessage } from '../../../src/core/parse-message';
 import { PreClickAbortError, UnknownOutcomeError } from '../../../src/executor/errors';
 import { formFieldsFromRequest, formValuesFromFields } from '../../../src/ui/form';
@@ -17,6 +19,7 @@ const worker = require('../src/index') as {
   modeFromEnv: () => 'create' | 'dry-run';
   executeJourney: (message: any, page: any, options: any) => Promise<any>;
   processMessage: (message: any, page: any, options?: any) => Promise<any>;
+  handler: (event: any, options?: any) => Promise<void>;
   isDuplicateReservation: (error: unknown) => boolean;
   isDuplicateWindowRefusal: (error: unknown) => boolean;
   readDuplicateWindowHours: (raw?: string) => 0 | 24 | 48;
@@ -217,6 +220,37 @@ function store() {
   };
 }
 
+interface QueueHarness {
+  store: QueueStore;
+  entries: QueueEntry[];
+  updates: { runId: string; patch: QueueEntryPatch }[];
+  failUpdates: boolean;
+}
+
+function queueHarness(): QueueHarness {
+  const harness: QueueHarness = {
+    entries: [],
+    updates: [],
+    failUpdates: false,
+    store: {
+      put: async () => {},
+      update: async () => {},
+      list: async () => [],
+    },
+  };
+  harness.store = {
+    put: async (entry: QueueEntry) => {
+      harness.entries.push({ ...entry });
+    },
+    update: async (runId: string, patch: QueueEntryPatch) => {
+      if (harness.failUpdates) throw new Error('queue unavailable for Ana Pérez');
+      harness.updates.push({ runId, patch: { ...patch } });
+    },
+    list: async () => harness.entries.map((entry) => ({ ...entry })),
+  };
+  return harness;
+}
+
 function runOptions(
   executor: any,
   writes: ReturnType<typeof store>,
@@ -279,6 +313,97 @@ test('default mode calls runCreate with the injected page, trace off and /tmp ar
     assert.equal(writes.outcomes[0].durationMs, 1234);
     assert.equal(writes.outcomes[0].reportPath, CREATED_RESULT.reportPath);
     assert.equal(writes.outcomes[0].recordedBy, 'executor');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('queue status follows running then created without affecting the journey', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor();
+    const writes = store();
+    const queue = queueHarness();
+
+    const result = await worker.processMessage(
+      buildMessage(),
+      fake.page,
+      runOptions(executor, writes, { queueStore: queue.store }),
+    );
+
+    assert.equal(result.kind, 'created');
+    assert.deepEqual(queue.updates, [
+      { runId: 'run-w2-test', patch: { status: 'running' } },
+      {
+        runId: 'run-w2-test',
+        patch: { status: 'created', shipmentId: '#EM123' },
+      },
+    ]);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a failing queue update never changes the shipment result', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor();
+    const writes = store();
+    const queue = queueHarness();
+    queue.failUpdates = true;
+
+    const result = await worker.processMessage(
+      buildMessage(),
+      fake.page,
+      runOptions(executor, writes, { queueStore: queue.store }),
+    );
+
+    assert.equal(result.kind, 'created');
+    assert.equal(writes.outcomes.length, 1);
+    assert.equal(writes.outcomes[0].status, 'created');
+    assert.equal(writes.outcomes[0].shipmentId, '#EM123');
+    assert.equal(queue.updates.length, 0);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a pre-outcome store failure marks error and is rethrown for retry', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor();
+    const writes = store();
+    const queue = queueHarness();
+
+    await assert.rejects(
+      worker.processMessage(
+        buildMessage(),
+        fake.page,
+        runOptions(executor, writes, {
+          queueStore: queue.store,
+          writeAttempt: async () => {
+            throw new Error('attempt write failed for Ana Pérez');
+          },
+        }),
+      ),
+      /attempt write failed/,
+    );
+
+    assert.deepEqual(queue.updates.map((update) => update.patch.status), ['running', 'error']);
+    assert.deepEqual(queue.updates[1], {
+      runId: 'run-w2-test',
+      patch: { status: 'error', detail: 'pre-outcome failure' },
+    });
+    assert.equal(JSON.stringify(queue.updates).includes('Ana Pérez'), false);
   } finally {
     restoreMode();
     restoreOrigin();
@@ -492,6 +617,7 @@ test('with 24 h a repeat inside the window is refused before the click', async (
     const fake = fakePage();
     const { executor, calls } = fakeExecutor();
     const writes = store();
+    const queue = queueHarness();
     const created = priorRun({
       outcome: {
         status: 'created',
@@ -504,7 +630,11 @@ test('with 24 h a repeat inside the window is refused before the click', async (
       worker.processMessage(
         buildMessage(),
         fake.page,
-        runOptions(executor, writes, { loadRecords: async () => [created], windowHours: 24 }),
+        runOptions(executor, writes, {
+          loadRecords: async () => [created],
+          windowHours: 24,
+          queueStore: queue.store,
+        }),
       ),
       (error: unknown) => {
         assert.ok(error instanceof GateRefused);
@@ -516,6 +646,49 @@ test('with 24 h a repeat inside the window is refused before the click', async (
     assert.equal(writes.attempts.length, 0, 'the refusal happens before the attempt write');
     assert.equal(calls.create.length, 0, 'the executor never clicks');
     assert.equal(fake.gotos.length, 0, 'the panel is not opened');
+    assert.deepEqual(queue.updates.map((update) => update.patch.status), ['running', 'refused']);
+    assert.deepEqual(queue.updates[1], {
+      runId: 'run-w2-test',
+      patch: { status: 'refused', detail: 'duplicate-window refusal' },
+    });
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('a lost duplicate reservation marks refused without opening the panel', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const writes = store();
+    const queue = queueHarness();
+
+    await assert.rejects(
+      worker.processMessage(
+        buildMessage(),
+        fake.page,
+        runOptions(executor, writes, {
+          queueStore: queue.store,
+          loadRecords: async () => [],
+          windowHours: 0,
+          writeAttempt: async () => {
+            throw new GateRefused('the run record dynamodb:table/run-w2-test already exists', []);
+          },
+        }),
+      ),
+      /already exists$/,
+    );
+
+    assert.deepEqual(queue.updates.map((update) => update.patch.status), ['running', 'refused']);
+    assert.deepEqual(queue.updates[1], {
+      runId: 'run-w2-test',
+      patch: { status: 'refused', detail: 'duplicate reservation' },
+    });
+    assert.equal(calls.create.length, 0);
+    assert.equal(fake.gotos.length, 0);
   } finally {
     restoreMode();
     restoreOrigin();
@@ -636,6 +809,155 @@ test('a missing or blank approval hash is refused before the browser opens', asy
   } finally {
     restoreOrigin();
   }
+});
+
+test('handler marks running before opening AgentCore and created after the journey', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor } = fakeExecutor();
+    const queue = queueHarness();
+    const events: string[] = [];
+    const update = queue.store.update;
+    queue.store.update = async (runId, patch) => {
+      events.push(`queue:${patch.status}`);
+      await update(runId, patch);
+    };
+
+    await worker.handler(
+      { Records: [{ body: JSON.stringify(buildMessage()) }] },
+      {
+        queueStore: queue.store,
+        mode: 'create',
+        logger: fakeLogger(),
+        executor,
+        loadRecords: async () => [],
+        writeAttempt: async () => {},
+        writeOutcome: async () => {},
+        openPage: async (job: (page: any) => Promise<unknown>) => {
+          events.push('open');
+          return job(fake.page);
+        },
+      },
+    );
+
+    assert.deepEqual(events, ['queue:running', 'open', 'queue:created']);
+    assert.deepEqual(queue.updates.map((update) => update.patch.status), ['running', 'created']);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('handler marks a retryable pre-outcome failure error and rethrows', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const queue = queueHarness();
+    let statusesWhenBrowserOpened: unknown[] = [];
+
+    await assert.rejects(
+      worker.handler(
+        { Records: [{ body: JSON.stringify(buildMessage()) }] },
+        {
+          queueStore: queue.store,
+          mode: 'create',
+          logger: fakeLogger(),
+          openPage: async () => {
+            statusesWhenBrowserOpened = queue.updates.map((update) => update.patch.status);
+            throw new Error('AgentCore unavailable for Ana Pérez');
+          },
+        },
+      ),
+      /AgentCore unavailable/,
+    );
+
+    assert.deepEqual(statusesWhenBrowserOpened, ['running']);
+    assert.deepEqual(queue.updates.map((update) => update.patch.status), ['running', 'error']);
+    assert.deepEqual(queue.updates[1], {
+      runId: 'run-w2-test',
+      patch: { status: 'error', detail: 'pre-outcome failure' },
+    });
+    assert.equal(JSON.stringify(queue.updates).includes('Ana Pérez'), false);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('handler marks running before a later duplicate-gate refusal', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const fake = fakePage();
+    const { executor, calls } = fakeExecutor();
+    const queue = queueHarness();
+    const events: string[] = [];
+    const update = queue.store.update;
+    queue.store.update = async (runId, patch) => {
+      events.push(`queue:${patch.status}`);
+      await update(runId, patch);
+    };
+    let attempts = 0;
+    const created = priorRun({
+      outcome: {
+        status: 'created',
+        finishedAt: new Date().toISOString(),
+        shipmentId: '#EM1',
+      },
+    });
+
+    await worker.handler(
+      { Records: [{ body: JSON.stringify(buildMessage()) }] },
+      {
+        queueStore: queue.store,
+        mode: 'create',
+        logger: fakeLogger(),
+        executor,
+        loadRecords: async () => [created],
+        windowHours: 24,
+        writeAttempt: async () => {
+          attempts += 1;
+        },
+        openPage: async (job: (page: any) => Promise<unknown>) => {
+          events.push('open');
+          return job(fake.page);
+        },
+      },
+    );
+
+    assert.deepEqual(events, ['queue:running', 'open', 'queue:refused']);
+    assert.deepEqual(queue.updates.map((update) => update.patch.status), ['running', 'refused']);
+    assert.deepEqual(queue.updates[1], {
+      runId: 'run-w2-test',
+      patch: { status: 'refused', detail: 'duplicate-window refusal' },
+    });
+    assert.equal(attempts, 0, 'the duplicate refusal happens before the attempt write');
+    assert.equal(calls.create.length, 0, 'the executor never clicks');
+    assert.equal(fake.gotos.length, 0, 'the panel is not opened');
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
+test('handler writes no queue status for an unreadable message or one without runId', async () => {
+  const queue = queueHarness();
+  let opened = 0;
+  const options = {
+    queueStore: queue.store,
+    openPage: async (job: (page: any) => Promise<unknown>) => {
+      opened += 1;
+      return job(fakePage().page);
+    },
+  };
+
+  await worker.handler({ Records: [{ body: '{not json' }] }, options);
+  await worker.handler({ Records: [{ body: JSON.stringify({ form: {} }) }] }, options);
+
+  assert.equal(opened, 0);
+  assert.equal(queue.updates.length, 0);
 });
 
 test('an approval hash mismatch is refused before the page is touched', async () => {

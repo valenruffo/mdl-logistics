@@ -10,6 +10,8 @@ import {
   messageFingerprint,
   type ExistingRun,
 } from "../../../src/cli/gates";
+import type { QueueEntryPatch, QueueStore } from "../../../src/cli/queueStore";
+import type { QueueEntry } from "../../../src/core/queue";
 import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
 import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
 import { requestFromForm, type FormValues } from "../../../src/ui/form";
@@ -21,6 +23,58 @@ const RUN_ID = "2026-02-01T00-00-00-000Z-test";
 const MESSAGE = "Pedido de prueba para encolar";
 const BUCKET = "mdl-session-test";
 const SESSION_KEY = "storage-state.json";
+
+const NOOP_QUEUE_STORE: QueueStore = {
+  put: async () => {},
+  update: async () => {},
+  list: async () => [],
+};
+
+interface QueueHarness {
+  store: QueueStore;
+  entries: QueueEntry[];
+  puts: QueueEntry[];
+  updates: { runId: string; patch: QueueEntryPatch }[];
+  listLimits: number[];
+  failPuts: boolean;
+  failUpdates: boolean;
+}
+
+function queueHarness(
+  configure: (harness: QueueHarness) => void = () => {},
+): QueueHarness {
+  const harness: QueueHarness = {
+    entries: [],
+    puts: [],
+    updates: [],
+    listLimits: [],
+    failPuts: false,
+    failUpdates: false,
+    store: {
+      put: async () => {},
+      update: async () => {},
+      list: async () => [],
+    },
+  };
+
+  harness.store = {
+    put: async (entry) => {
+      if (harness.failPuts) throw new Error("queue put failed for Ana Pérez");
+      harness.puts.push({ ...entry });
+    },
+    update: async (runId, patch) => {
+      if (harness.failUpdates) throw new Error("queue update failed for Ana Pérez");
+      harness.updates.push({ runId, patch: { ...patch } });
+    },
+    list: async (limit = 50) => {
+      harness.listLimits.push(limit);
+      return harness.entries.map((entry) => ({ ...entry }));
+    },
+  };
+
+  configure(harness);
+  return harness;
+}
 
 const FORM: FormValues = {
   modalidad: "domicilio",
@@ -111,11 +165,13 @@ function appWith(
   harness: StoreHarness,
   sqs: AwsSender = { send: async () => ({}) },
   s3: AwsSender = { send: async () => ({}) },
+  queueStore: QueueStore = NOOP_QUEUE_STORE,
 ) {
   return createApi({
     runStore: harness.store,
     sqs,
     s3,
+    queueStore,
     queueUrl: "https://sqs.us-east-2.amazonaws.com/123456789012/mdl-shipments",
     sessionBucket: BUCKET,
     sessionKey: SESSION_KEY,
@@ -173,6 +229,131 @@ test("enqueue validates the form, hashes with the shared logic, and sends SQS", 
   assert.deepEqual(queued["form"], { ...FORM, modalidad: "domicilio" });
 });
 
+test("enqueue writes the queue entry before sending SQS", async () => {
+  const harness = storeHarness();
+  const queue = queueHarness();
+  const order: string[] = [];
+  const put = queue.store.put;
+  queue.store.put = async (entry) => {
+    order.push("queue");
+    await put(entry);
+  };
+  const sqs: AwsSender = {
+    send: async () => {
+      order.push("sqs");
+      return {};
+    },
+  };
+  const app = appWith(harness, sqs, undefined, queue.store);
+
+  const response = await enqueue(app);
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(order, ["queue", "sqs"]);
+  assert.equal(queue.puts.length, 1);
+  assert.deepEqual(queue.puts[0], {
+    runId: RUN_ID,
+    status: "enqueued",
+    modality: "domicilio",
+    createdAt: "2026-02-01T00:00:00.000Z",
+    updatedAt: "2026-02-01T00:00:00.000Z",
+    shipmentId: null,
+    detail: null,
+  });
+});
+
+test("an SQS failure marks the queue entry error without changing the response", async () => {
+  const harness = storeHarness();
+  const queue = queueHarness();
+  const app = appWith(
+    harness,
+    {
+      send: async () => {
+        throw new Error("SQS unavailable for Ana Pérez");
+      },
+    },
+    undefined,
+    queue.store,
+  );
+
+  const response = await enqueue(app);
+
+  assert.equal(response.status, 500);
+  const body = (await response.json()) as { status: string };
+  assert.equal(body.status, "failed");
+  assert.equal(queue.puts.length, 1);
+  assert.deepEqual(queue.updates, [
+    { runId: RUN_ID, patch: { status: "error", detail: "SQS send failed" } },
+  ]);
+  assert.equal(JSON.stringify(queue.updates).includes("Ana Pérez"), false);
+});
+
+test("queue write failures never block the enqueue or change its response", async () => {
+  const logged: unknown[][] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+
+  try {
+    const harness = storeHarness();
+    const queue = queueHarness((current) => {
+      current.failPuts = true;
+    });
+    let sends = 0;
+    const app = appWith(
+      harness,
+      {
+        send: async () => {
+          sends += 1;
+          return {};
+        },
+      },
+      undefined,
+      queue.store,
+    );
+
+    const response = await enqueue(app);
+
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), {
+      status: "enqueued",
+      state: "enqueued",
+      runId: RUN_ID,
+    });
+    assert.equal(sends, 1);
+    assert.equal(queue.puts.length, 0);
+    assert.equal(JSON.stringify(logged).includes("Ana Pérez"), false);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("a queue update failure cannot change the SQS failure path", async () => {
+  const harness = storeHarness();
+  const queue = queueHarness((current) => {
+    current.failUpdates = true;
+  });
+  const app = appWith(
+    harness,
+    {
+      send: async () => {
+        throw new Error("SQS unavailable");
+      },
+    },
+    undefined,
+    queue.store,
+  );
+
+  const response = await enqueue(app);
+
+  assert.equal(response.status, 500);
+  const body = (await response.json()) as { status: string };
+  assert.equal(body.status, "failed");
+  assert.equal(queue.puts.length, 1, "the enqueued attempt is still written first");
+  assert.equal(queue.updates.length, 0);
+});
+
 test("enqueue rejects an invalid form with the form's field errors", async () => {
   const harness = storeHarness();
   let sends = 0;
@@ -221,6 +402,75 @@ test("an unresolved run for the same message is a 409 and is not enqueued", asyn
   assert.match(body.reason, /unresolved/);
   assert.equal(sends, 0);
   assert.equal(harness.attempts, 0);
+});
+
+// ------------------------------------------------------------------- queue
+
+function queueEntry(overrides: Partial<QueueEntry> = {}): QueueEntry {
+  return {
+    runId: RUN_ID,
+    status: "enqueued",
+    modality: "domicilio",
+    createdAt: "2026-02-01T00:00:00.000Z",
+    updatedAt: "2026-02-01T00:00:00.000Z",
+    shipmentId: null,
+    detail: null,
+    ...overrides,
+  };
+}
+
+test("queue returns the store entries newest-first projection", async () => {
+  const harness = storeHarness();
+  const queue = queueHarness((current) => {
+    current.entries.push(
+      queueEntry({ runId: "run-old", status: "created", shipmentId: "#EM1" }),
+      queueEntry({ runId: "run-new", status: "running", createdAt: "2026-02-01T00:00:02.000Z", updatedAt: "2026-02-01T00:00:02.000Z" }),
+    );
+  });
+  const app = appWith(harness, undefined, undefined, queue.store);
+
+  const response = await app.request("http://dashboard.local/api/queue");
+
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { entries: QueueEntry[] };
+  assert.deepEqual(body, { entries: [queue.entries[1]!, queue.entries[0]!] });
+  assert.deepEqual(queue.listLimits, [50]);
+});
+
+async function withQueueTable(
+  value: string | undefined,
+  run: () => void | Promise<void>,
+): Promise<void> {
+  const previous = process.env.MDL_QUEUE_TABLE;
+  if (value === undefined) delete process.env.MDL_QUEUE_TABLE;
+  else process.env.MDL_QUEUE_TABLE = value;
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete process.env.MDL_QUEUE_TABLE;
+    else process.env.MDL_QUEUE_TABLE = previous;
+  }
+}
+
+test("queue is an empty 200 response when MDL_QUEUE_TABLE is disabled", async () => {
+  await withQueueTable(undefined, async () => {
+    const harness = storeHarness();
+    const app = createApi({
+      runStore: harness.store,
+      sqs: { send: async () => ({}) },
+      s3: { send: async () => ({}) },
+      queueUrl: "https://sqs.us-east-2.amazonaws.com/123456789012/mdl-shipments",
+      sessionBucket: BUCKET,
+      sessionKey: SESSION_KEY,
+      now: () => Date.parse("2026-02-01T00:00:00.000Z"),
+      createRunId: () => RUN_ID,
+    });
+
+    const response = await app.request("http://dashboard.local/api/queue");
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { entries: [] });
+  });
 });
 
 // --------------------------------------------------------------------- runs

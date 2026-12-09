@@ -13,6 +13,13 @@ import {
   messageFingerprint,
 } from "../../../src/cli/gates";
 import { dynamoRunStore } from "../../../src/cli/dynamoRunStore";
+import {
+  createQueueStore,
+  QUEUE_LIST_MAX,
+  type QueueEntryPatch,
+  type QueueStore,
+} from "../../../src/cli/queueStore";
+import { QUEUE_STATUS, type QueueEntry } from "../../../src/core/queue";
 import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
 import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
 import { requestFromForm } from "../../../src/ui/form";
@@ -45,6 +52,8 @@ export interface ApiDependencies {
   sessionKey?: string;
   /** Injectable session-renewal service; defaults to the AgentCore live view. */
   sessionLogin?: SessionLogin;
+  /** Dashboard queue-status read model; defaults to MDL_QUEUE_TABLE when set. */
+  queueStore?: QueueStore;
   now?: () => number;
   createRunId?: () => string;
 }
@@ -72,6 +81,27 @@ function textOf(source: Record<string, unknown> | null, key: string): string | n
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Queue failures are observability only: log no payload or recipient data. */
+function safeErrorName(error: unknown): string {
+  if (error instanceof Error && error.name !== "") return error.name;
+  if (isRecord(error) && typeof error["name"] === "string" && error["name"] !== "") {
+    return error["name"];
+  }
+  return "Error";
+}
+
+async function queueWriteBestEffort(
+  scope: string,
+  runId: string,
+  write: () => Promise<void>,
+): Promise<void> {
+  try {
+    await write();
+  } catch (error) {
+    console.error(scope, { runId, error: safeErrorName(error) });
+  }
 }
 
 /**
@@ -323,11 +353,47 @@ export function createApi(deps: ApiDependencies = {}): Hono {
   const s3: AwsSender =
     deps.s3 ?? deps.s3Client ?? (new S3Client({ region }) as unknown as AwsSender);
 
+  const queueTableName = (process.env.MDL_QUEUE_TABLE ?? "").trim();
+  let queueStore: QueueStore | null = deps.queueStore ?? null;
+  if (queueStore === null && queueTableName !== "") {
+    try {
+      queueStore = createQueueStore({
+        tableName: queueTableName,
+        region,
+        ...(injectedDynamo === undefined ? {} : { client: injectedDynamo }),
+      });
+    } catch (error) {
+      // Constructing the optional read model must never take down the API.
+      console.error("queue store init", { error: safeErrorName(error) });
+      queueStore = null;
+    }
+  }
+
   const sessionLogin =
     deps.sessionLogin ??
     createSessionLogin({ s3, region, bucket: sessionBucket, sessionKey, now });
 
   const app = new Hono().basePath("/api");
+
+  app.get("/queue", async (c) => {
+    if (queueStore === null) return c.json({ entries: [] });
+
+    let entries: QueueEntry[];
+    try {
+      const listed = await queueStore.list(QUEUE_LIST_MAX);
+      entries = [...listed]
+        .sort((left, right) => {
+          const byCreatedAt = right.createdAt.localeCompare(left.createdAt);
+          return byCreatedAt !== 0 ? byCreatedAt : right.runId.localeCompare(left.runId);
+        })
+        .slice(0, QUEUE_LIST_MAX);
+    } catch (error) {
+      // A missing/unreadable status table must not take down the dashboard.
+      console.error("GET /api/queue", { error: safeErrorName(error) });
+      return c.json({ entries: [] });
+    }
+    return c.json({ entries });
+  });
 
   app.post("/shipments", async (c) => {
     const parsed = await readJsonBody(c);
@@ -422,8 +488,27 @@ export function createApi(deps: ApiDependencies = {}): Hono {
       );
     }
 
-    const runId = deps.createRunId?.() ?? `${new Date(now()).toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 12)}`;
+    const generatedAt = now();
+    const runId = deps.createRunId?.() ?? `${new Date(generatedAt).toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 12)}`;
     const queuedForm = { ...form, modalidad: request.modality };
+    const queuedAt = new Date(generatedAt).toISOString();
+
+    // The queue is a best-effort read model: this write must never prevent the
+    // SQS send, and its failure is logged without the message or recipient.
+    if (queueStore !== null) {
+      const entry: QueueEntry = {
+        runId,
+        status: QUEUE_STATUS.ENQUEUED,
+        modality: request.modality,
+        createdAt: queuedAt,
+        updatedAt: queuedAt,
+        shipmentId: null,
+        detail: null,
+      };
+      await queueWriteBestEffort("POST /api/shipments queue", runId, () =>
+        queueStore.put(entry),
+      );
+    }
 
     try {
       await sqs.send(
@@ -440,6 +525,15 @@ export function createApi(deps: ApiDependencies = {}): Hono {
         }),
       );
     } catch (error) {
+      if (queueStore !== null) {
+        const patch: QueueEntryPatch = {
+          status: QUEUE_STATUS.ERROR,
+          detail: "SQS send failed",
+        };
+        await queueWriteBestEffort("POST /api/shipments queue", runId, () =>
+          queueStore.update(runId, patch),
+        );
+      }
       logCaughtError("POST /api/shipments enqueue", error);
       return c.json(
         { status: "failed", reason: `the shipment could not be enqueued: ${messageOf(error)}` },

@@ -135,3 +135,18 @@ L13 (IaC durability): the operator authorized `create`. No test shipment was
 enqueued. `MDL_WORKER_MODE=create` is now explicit on `ShipmentWorker` in
 `aws/infra/template.yaml`, merged with the Globals environment, so future SAM
 deploys do not reset the live worker mode.
+
+L14 (dashboard queue status): the dashboard gets a separate best-effort read
+model. `POST /api/shipments` writes an `enqueued` item (keyed by `runId`, TTL
+seven days) before `SendMessage`; the worker updates `running` and then the
+closed outcome vocabulary (`created`, `unknown`, `not-created`,
+`session-expired`, `dry-run`, `refused`, or `error`). `GET /api/queue` scans
+a bounded multi-page prefix of up to 1,000 evaluated items, skips malformed rows,
+sorts by `createdAt` newest-first, and returns at most 50.
+The queue table is retained and PAY_PER_REQUEST, with its name supplied through
+`MDL_QUEUE_TABLE`. Every queue write is best-effort and logs only runId plus a
+safe error name, never the message or recipient. This status is
+**non-authoritative for shipment safety**: the run store's attempt/outcome
+records, open-attempt reservation, duplicate gate, and click boundary remain
+the sole authority; queue data must never drive retries, duplicate decisions,
+or a create click.
