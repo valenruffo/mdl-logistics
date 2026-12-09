@@ -688,14 +688,36 @@ export class EnvioNube {
     return (await frame.getByText(copyPattern(text), { exact: false }).count().catch(() => 0)) > 0;
   }
 
-  /** Best-effort read of the nearest `div`/`section`/`article`/`li` around a text. */
+  /**
+   * Best-effort read of the full Nimbus card around a text.
+   *
+   * The summary/detail labels are H5s inside a header div (title + `Editar`), so
+   * the nearest generic ancestor stops at that header and loses the carrier,
+   * price and recipient data. The full content lives in the ancestor whose class
+   * contains `nimbus-card_container`; prefer that card, then fall back to the
+   * nearest `div`/`section`/`article`/`li`, then the label itself.
+   */
   private async containerText(frame: Frame, text: string): Promise<string | null> {
     const label = frame.getByText(copyPattern(text), { exact: false }).first();
-    const container = label
-      .locator('xpath=ancestor::*[self::div or self::section or self::article or self::li][1]')
-      .first();
-    const hasContainer = (await container.count().catch(() => 0)) > 0;
-    const source = hasContainer ? container : label;
+    // Walk ancestors nearest-first: the first class match is the actual Nimbus
+    // card; the first generic container remains the fallback for other markup.
+    let card: Locator | null = null;
+    let nearestContainer: Locator | null = null;
+    let current = label;
+    for (;;) {
+      const ancestor = current
+        .locator('xpath=ancestor::*[self::div or self::section or self::article or self::li][1]')
+        .first();
+      if ((await ancestor.count().catch(() => 0)) === 0) break;
+      if (nearestContainer === null) nearestContainer = ancestor;
+      const className = await ancestor.getAttribute('class').catch(() => null);
+      if (className !== null && className.includes('nimbus-card_container')) {
+        card = ancestor;
+        break;
+      }
+      current = ancestor;
+    }
+    const source = card ?? nearestContainer ?? label;
     const raw = await source.innerText({ timeout: 3_000 }).catch(() => '');
     const compact = raw
       .replace(/[ \t]+/g, ' ')

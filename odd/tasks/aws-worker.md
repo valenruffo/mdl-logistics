@@ -116,3 +116,17 @@ already says in words. The console's human resolution goes through the same
 adapter, so resolving an unknown also releases the sentinel. The ingest's
 read-then-send stays as fast feedback only; the worker's transaction is the
 authority, because a read is not a reservation.
+
+L10 (finding, fixed): live DOM inspection of the Envío Nube summary showed
+`containerText()` returning `"Datos para envío\nEditar"`,
+`"Modalidad de envío\nEditar"` (without carrier or price), and
+`"Datos del destinatario\nEditar"`. The observed DOM is `H5.title` → header DIV
+(`title + Editar`) → `DIV.nimbus-card_padding_none__...` →
+`DIV.nimbus-card_container__tid0fo0 ...` (full card content) → outer grid; the
+nearest generic ancestor was only the header wrapper. `containerText()` now
+prefers the nearest ancestor whose class contains `nimbus-card_container`, then
+falls back to the previous nearest `div`/`section`/`article`/`li`, then the
+label. Whitespace normalization, the 2,000-char cap, and `null` on empty are
+unchanged. The shared helper fixes both the `readSummary()` cards and the
+`readDetail()` `Datos del envío` card; no click, gate, or journey behavior
+changed.
