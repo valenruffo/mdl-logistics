@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { SendMessageCommand } from "@aws-sdk/client-sqs";
+import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { NextRequest } from "next/server";
 
 import {
@@ -29,6 +30,21 @@ const NOOP_QUEUE_STORE: QueueStore = {
   update: async () => {},
   list: async () => [],
 };
+
+/** Captures the queue table commands without any AWS call. */
+function queueTableProbe(): {
+  client: DynamoDBDocumentClient;
+  commands: unknown[];
+} {
+  const commands: unknown[] = [];
+  const client = {
+    send: async (command: unknown) => {
+      commands.push(command);
+      return { Items: [] };
+    },
+  } as unknown as DynamoDBDocumentClient;
+  return { client, commands };
+}
 
 interface QueueHarness {
   store: QueueStore;
@@ -452,11 +468,64 @@ async function withQueueTable(
   }
 }
 
-test("queue is an empty 200 response when MDL_QUEUE_TABLE is disabled", async () => {
+test("queue resolves its table from MDL_QUEUE_TABLE with the production fallback", async () => {
+  const cases: { configured: string | undefined; expected: string }[] = [
+    { configured: undefined, expected: "mdl-dashboard-queue" },
+    { configured: "", expected: "mdl-dashboard-queue" },
+    { configured: "   ", expected: "mdl-dashboard-queue" },
+    { configured: "custom-queue-table", expected: "custom-queue-table" },
+  ];
+
+  for (const { configured, expected } of cases) {
+    await withQueueTable(configured, async () => {
+      const harness = storeHarness();
+      const probe = queueTableProbe();
+      const app = createApi({
+        runStore: harness.store,
+        dynamo: probe.client,
+        sqs: { send: async () => ({}) },
+        s3: { send: async () => ({}) },
+        queueUrl: "https://sqs.us-east-2.amazonaws.com/123456789012/mdl-shipments",
+        sessionBucket: BUCKET,
+        sessionKey: SESSION_KEY,
+        now: () => Date.parse("2026-02-01T00:00:00.000Z"),
+        createRunId: () => RUN_ID,
+      });
+
+      const response = await app.request("http://dashboard.local/api/queue");
+
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { entries: [] });
+      assert.equal(probe.commands.length, 1);
+      const command = probe.commands[0] as { input?: { TableName?: string } };
+      assert.equal(command.input?.TableName, expected);
+    });
+  }
+});
+
+test("an injected queue store wins over the MDL_QUEUE_TABLE fallback", async () => {
+  await withQueueTable(undefined, async () => {
+    const harness = storeHarness();
+    const queue = queueHarness((current) => {
+      current.entries.push(queueEntry({ runId: "run-injected" }));
+    });
+    const app = appWith(harness, undefined, undefined, queue.store);
+
+    const response = await app.request("http://dashboard.local/api/queue");
+
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { entries: QueueEntry[] };
+    assert.deepEqual(body.entries.map((entry) => entry.runId), ["run-injected"]);
+    assert.deepEqual(queue.listLimits, [50]);
+  });
+});
+
+test("queue is an empty 200 response for an explicitly disabled store", async () => {
   await withQueueTable(undefined, async () => {
     const harness = storeHarness();
     const app = createApi({
       runStore: harness.store,
+      queueStore: null,
       sqs: { send: async () => ({}) },
       s3: { send: async () => ({}) },
       queueUrl: "https://sqs.us-east-2.amazonaws.com/123456789012/mdl-shipments",

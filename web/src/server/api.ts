@@ -52,8 +52,12 @@ export interface ApiDependencies {
   sessionKey?: string;
   /** Injectable session-renewal service; defaults to the AgentCore live view. */
   sessionLogin?: SessionLogin;
-  /** Dashboard queue-status read model; defaults to MDL_QUEUE_TABLE when set. */
-  queueStore?: QueueStore;
+  /**
+   * Dashboard queue-status read model. Defaults to MDL_QUEUE_TABLE when set
+   * and to the production table otherwise; an injected store wins and an
+   * explicit null disables it.
+   */
+  queueStore?: QueueStore | null;
   now?: () => number;
   createRunId?: () => string;
 }
@@ -353,9 +357,16 @@ export function createApi(deps: ApiDependencies = {}): Hono {
   const s3: AwsSender =
     deps.s3 ?? deps.s3Client ?? (new S3Client({ region }) as unknown as AwsSender);
 
-  const queueTableName = (process.env.MDL_QUEUE_TABLE ?? "").trim();
-  let queueStore: QueueStore | null = deps.queueStore ?? null;
-  if (queueStore === null && queueTableName !== "") {
+  const configuredQueueTable = process.env.MDL_QUEUE_TABLE?.trim();
+  const queueTableName =
+    configuredQueueTable === undefined || configuredQueueTable === ""
+      ? "mdl-dashboard-queue"
+      : configuredQueueTable;
+  let queueStore: QueueStore | null;
+  if (deps.queueStore !== undefined) {
+    // An injected store wins; an explicit null keeps the read model disabled.
+    queueStore = deps.queueStore;
+  } else {
     try {
       queueStore = createQueueStore({
         tableName: queueTableName,

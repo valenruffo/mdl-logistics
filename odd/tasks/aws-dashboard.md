@@ -332,3 +332,20 @@ then stopped in TypeScript on `web/src/server/api.test.ts:46` (the concurrently
 added queue test harness casts an object without `store` to `QueueHarness`);
 that server test is outside this task's allowed edit surfaces. No AWS call was
 made and no commit was created.
+
+L15 (dashboard queue runtime): the queue table ARN had to be added to the
+Amplify compute role's `mdl-dashboard-resources` policy. That role is managed
+outside the SAM template, so the grant is not represented in
+`aws/infra/template.yaml`. `web/src/server/api.ts` now falls back to the fixed
+production table name `mdl-dashboard-queue` when `MDL_QUEUE_TABLE` is absent
+or empty; an explicit non-empty env value still wins, an injected `queueStore`
+still wins, and an explicitly disabled store stays disabled. The queue is a
+**non-authoritative read model**: the run store, open-attempt reservation,
+duplicate gate and click boundary remain the only authority for shipment
+safety; queue data never drives a retry, a duplicate decision or a create
+click.
+
+Evidence: `npm test` in `web/` passed 40/40, including the fallback table
+resolution, injected-store precedence and the explicitly disabled store;
+`npx tsc --noEmit --incremental false` passed; `npm run build` passed
+(Next 16.5.1). No AWS call was made and no commit was created.
