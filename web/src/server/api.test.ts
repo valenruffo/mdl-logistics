@@ -399,6 +399,53 @@ test("enqueue rejects an invalid form with the form's field errors", async () =>
   assert.equal(harness.attempts, 0);
 });
 
+test("enqueue rejects an over-limit value with the field and message, before the queue and SQS", async () => {
+  const harness = storeHarness();
+  const queue = queueHarness();
+  let sends = 0;
+  const app = appWith(
+    harness,
+    {
+      send: async () => {
+        sends += 1;
+        return {};
+      },
+    },
+    undefined,
+    queue.store,
+  );
+
+  const response = await app.request(
+    jsonRequest("/api/shipments", "POST", {
+      message: MESSAGE,
+      form: { ...FORM, address: "a".repeat(101) },
+      modality: "domicilio",
+    }),
+  );
+  assert.equal(response.status, 400);
+  const body = (await response.json()) as {
+    status: string;
+    errors: { field: string; message: string }[];
+  };
+  assert.equal(body.status, "invalid-form");
+  assert.deepEqual(body.errors, [
+    { field: "address", message: "«Calle»: máximo 100 caracteres (tiene 101)" },
+  ]);
+  assert.equal(sends, 0);
+  assert.equal(queue.puts.length, 0);
+  assert.equal(harness.attempts, 0);
+
+  // Exactly at the limit is accepted.
+  const ok = await app.request(
+    jsonRequest("/api/shipments", "POST", {
+      message: MESSAGE,
+      form: { ...FORM, address: "a".repeat(100) },
+      modality: "domicilio",
+    }),
+  );
+  assert.equal(ok.status, 202);
+});
+
 test("an unresolved run for the same message is a 409 and is not enqueued", async () => {
   const harness = storeHarness((current) => {
     current.records.push(existingRun());

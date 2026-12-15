@@ -942,6 +942,53 @@ test('handler marks running before a later duplicate-gate refusal', async () => 
   }
 });
 
+test('an over-limit message is refused before the browser opens and the queue is marked refused', async () => {
+  const restoreMode = withEnv('MDL_WORKER_MODE', 'create');
+  const restoreOrigin = withEnv('MDL_STORE_ORIGIN', 'https://store.example');
+  try {
+    const queue = queueHarness();
+    const valid = buildMessage();
+    const message = buildMessage({ form: { ...valid.form, address: 'a'.repeat(101) } });
+    let opened = 0;
+    let attempts = 0;
+    const { executor, calls } = fakeExecutor();
+
+    await worker.handler(
+      { Records: [{ body: JSON.stringify(message) }] },
+      {
+        queueStore: queue.store,
+        mode: 'create',
+        logger: fakeLogger(),
+        executor,
+        writeAttempt: async () => {
+          attempts += 1;
+        },
+        openPage: async (job: (page: any) => Promise<unknown>) => {
+          opened += 1;
+          return job(fakePage().page);
+        },
+      },
+    );
+
+    assert.equal(opened, 0, 'no browser session is opened');
+    assert.equal(attempts, 0);
+    assert.equal(calls.create.length, 0);
+    assert.deepEqual(queue.updates, [
+      {
+        runId: 'run-w2-test',
+        patch: { status: 'refused', detail: 'the shipment form is not valid' },
+      },
+    ]);
+    const serialized = JSON.stringify(queue.updates);
+    assert.ok(!serialized.includes('juan'), 'the detail never carries the recipient');
+    assert.ok(!serialized.includes('aaaa'), 'the detail never carries form values');
+    assert.throws(() => worker.prepareShipment(message), /the shipment form is not valid/);
+  } finally {
+    restoreMode();
+    restoreOrigin();
+  }
+});
+
 test('handler writes no queue status for an unreadable message or one without runId', async () => {
   const queue = queueHarness();
   let opened = 0;

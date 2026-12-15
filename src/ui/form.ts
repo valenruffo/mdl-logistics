@@ -30,6 +30,7 @@
  */
 import { DEFAULT_CONFIG, type PackageDefaults, type ProjectConfig } from '../core/config';
 import { POSTAL_CODE_HINT, isPostalCode, normalizePostalCode } from '../core/postal-code';
+import { fieldLimit, fieldLimitUnit, limitedLength } from '../core/field-limits';
 import { resolveProvince } from '../core/provinces';
 import type {
   AnyShipmentRequest,
@@ -411,6 +412,8 @@ export interface FormField {
   /** True when the field spans the whole grid width. */
   wide: boolean;
   help: string;
+  /** The panel's measured length limit for this field, when one was measured. */
+  maxLength?: number;
   value: string;
   /** Non-empty when the value was computed rather than parsed (R12). */
   derived: Derivation[];
@@ -516,6 +519,7 @@ function fieldsForModalidad(
 ): FormField[] {
   return FIELD_ORDER[modality].map((key) => {
     const spec = specOf(key);
+    const maxLength = fieldLimit(spec.key);
     return {
       key: spec.key,
       label: spec.label,
@@ -527,6 +531,7 @@ function fieldsForModalidad(
       groupLabel: FORM_GROUP_LABELS[spec.group],
       wide: spec.wide,
       help: spec.help,
+      ...(maxLength === undefined ? {} : { maxLength }),
       value: values[spec.key],
       derived: derivations.filter((derivation) => derivationAnchorField(derivation) === spec.key),
     };
@@ -584,6 +589,20 @@ function collapse(value: string): string {
 const MEASURE_PATTERN = /^\d+(?:\.\d+)?$/;
 
 /**
+ * Refuses a value longer than the panel's measured limit for the field. Never
+ * truncates: the operator must shorten it, so what is approved is what is typed.
+ */
+function pushIfOverLimit(errors: FormIssue[], key: FormKey, value: string): void {
+  const limit = fieldLimit(key);
+  const length = limitedLength(key, value);
+  if (limit === undefined || length <= limit) return;
+  errors.push({
+    field: key,
+    message: `«${specOf(key).label}»: máximo ${limit} ${fieldLimitUnit(key)} (tiene ${length})`,
+  });
+}
+
+/**
  * Rebuilds the request from the posted form values.
  *
  * This is the only place edited values become a payload, and every rule here is
@@ -619,6 +638,7 @@ function domicilioRequestFromForm(values: FormValues): FormBuildResult {
     if (value === '' && requiredOf(key)) {
       errors.push({ field: key, message: `«${specOf(key).label}» es obligatorio` });
     }
+    pushIfOverLimit(errors, key, value);
     return value;
   };
 
@@ -660,6 +680,7 @@ function domicilioRequestFromForm(values: FormValues): FormBuildResult {
       });
       return null;
     }
+    pushIfOverLimit(errors, key, raw);
     return Number(raw);
   };
 
@@ -677,6 +698,7 @@ function domicilioRequestFromForm(values: FormValues): FormBuildResult {
         message: `«Monto total abonado» debe ser un número en $ (recibido «${declaredRaw}»)`,
       });
     } else {
+      pushIfOverLimit(errors, 'declaredValue', declaredRaw);
       declaredValueArs = Number(declaredRaw);
     }
   }
@@ -733,6 +755,7 @@ function sucursalRequestFromForm(values: FormValues): FormBuildResult {
     if (value === '' && requiredOf(key)) {
       errors.push({ field: key, message: `«${specOf(key).label}» es obligatorio` });
     }
+    pushIfOverLimit(errors, key, value);
     return value;
   };
 
@@ -767,6 +790,7 @@ function sucursalRequestFromForm(values: FormValues): FormBuildResult {
       });
       return null;
     }
+    pushIfOverLimit(errors, key, raw);
     return Number(raw);
   };
 
@@ -790,6 +814,7 @@ function sucursalRequestFromForm(values: FormValues): FormBuildResult {
       message: `«Monto declarado» debe ser un número en $ (recibido «${declaredRaw}»)`,
     });
   } else {
+    pushIfOverLimit(errors, 'declaredValue', declaredRaw);
     declaredValueArs = Number(declaredRaw);
   }
 

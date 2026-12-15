@@ -16,6 +16,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { fieldLimitUnit, limitedLength } from "../../../src/core/field-limits";
 import type { MessageModality } from "../../../src/core/types";
 import type { FormField } from "../../../src/ui/form";
 import type { EnqueueResponse } from "@/types";
@@ -38,6 +39,17 @@ function valuesOf(fields: readonly FormField[]): Record<string, string> {
   const values: Record<string, string> = {};
   for (const field of fields) values[field.key] = field.value;
   return values;
+}
+
+/** The fields of the current form whose value exceeds the panel's measured limit. */
+function overLimitFields(
+  fields: readonly FormField[],
+  values: Record<string, string>,
+): FormField[] {
+  return fields.filter((field) => {
+    if (field.maxLength === undefined) return false;
+    return limitedLength(field.key, values[field.key] ?? "") > field.maxLength;
+  });
 }
 
 function groupFields(fields: readonly FormField[]): Map<string, FormField[]> {
@@ -72,6 +84,8 @@ export function ShipmentComposer({
   const currentValues = valuesByModality?.[modalidad] ?? {};
   const groups = useMemo(() => groupFields(currentFields), [currentFields]);
   const messageIsParsed = parsedMessage === message && parsedView !== null;
+  const overLimit = overLimitFields(currentFields, currentValues);
+  const hasOverLimit = overLimit.length > 0;
 
   function applyAnalysis(result: MessageView, sourceMessage: string) {
     setView(result);
@@ -142,6 +156,10 @@ export function ShipmentComposer({
   async function enqueue() {
     if (!messageIsParsed || valuesByModality === null) {
       setValidationMessage("Analizá el mensaje actual antes de encolar.");
+      return;
+    }
+    if (hasOverLimit) {
+      setValidationMessage("Hay campos que superan el máximo del panel.");
       return;
     }
 
@@ -233,7 +251,7 @@ export function ShipmentComposer({
               {analysisPending ? "Analizando…" : "Analizar"}
             </Button>
             <Button
-              disabled={!messageIsParsed || enqueuePending}
+              disabled={!messageIsParsed || enqueuePending || hasOverLimit}
               onClick={enqueue}
               type="button"
             >
@@ -242,6 +260,12 @@ export function ShipmentComposer({
             {parsedMessage !== null && parsedMessage !== message ? (
               <span className="text-sm text-amber-700">
                 El mensaje cambió: analizalo de nuevo.
+              </span>
+            ) : null}
+            {messageIsParsed && hasOverLimit ? (
+              <span className="text-sm text-red-700" role="alert">
+                No se puede encolar: {overLimit.map((field) => field.label).join(", ")}{" "}
+                {overLimit.length === 1 ? "supera" : "superan"} el máximo del panel.
               </span>
             ) : null}
             {validationMessage !== null ? (
@@ -367,6 +391,12 @@ export function ShipmentComposer({
                       );
                     }
 
+                    const limit = field.maxLength;
+                    const unit = fieldLimitUnit(field.key);
+                    const length = limitedLength(field.key, value);
+                    const over = limit !== undefined && length > limit;
+                    const nearLimit = limit !== undefined && length >= Math.ceil(limit * 0.8);
+
                     return (
                       <div className={`flex flex-col gap-1.5 ${wide}`} key={field.key}>
                         <div className="flex items-center gap-2">
@@ -384,9 +414,26 @@ export function ShipmentComposer({
                         <Input
                           id={id}
                           inputMode={field.kind === "measure" ? "decimal" : undefined}
+                          // Digit-counted fields (phone) accept punctuation the panel
+                          // drops, so a raw maxLength would cut valid input.
+                          maxLength={unit === "caracteres" ? limit : undefined}
+                          aria-invalid={over || undefined}
+                          aria-describedby={limit === undefined ? undefined : `${id}-limit`}
                           value={value}
                           onChange={(event) => changeField(field.key, event.target.value)}
                         />
+                        {limit !== undefined && (nearLimit || over) ? (
+                          <p
+                            id={`${id}-limit`}
+                            className={`text-xs ${over ? "text-red-700" : "text-muted-foreground"}`}
+                            role={over ? "alert" : undefined}
+                          >
+                            <span>
+                              {length}/{limit}
+                            </span>
+                            {over ? ` · Máximo ${limit} ${unit}: acortá el valor.` : null}
+                          </p>
+                        ) : null}
                         {field.help ? (
                           <p className="text-xs text-muted-foreground">{field.help}</p>
                         ) : null}

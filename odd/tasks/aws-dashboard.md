@@ -349,3 +349,45 @@ Evidence: `npm test` in `web/` passed 40/40, including the fallback table
 resolution, injected-store precedence and the explicitly disabled store;
 `npx tsc --noEmit --incremental false` passed; `npm run build` passed
 (Next 16.5.1). No AWS call was made and no commit was created.
+
+L16 (panel field limits): some Envío Nube inputs cap their length, and long
+values used to fail late in the worker. The limits were measured read-only on
+2026-12-15 with `scripts/probe-field-limits.ts` (production AgentCore Browser,
+session read from S3 into memory only, fictional request, 400 characters typed
+into every visible input and then cleared; nothing submitted, no shipment
+created) and are encoded in `src/core/field-limits.ts`.
+
+| Form field | Panel input | Limit | How measured |
+| --- | --- | --- | --- |
+| `city` | `address.city` | 30 | `maxlength` attribute; 30 of 400 accepted |
+| `address` (Calle) | `address.address` | 100 | `maxlength` attribute; 100 of 400 accepted |
+| `number` | `address.number` | 6 | `maxlength` attribute; 6 of 400 accepted |
+| `complement` | `address.complement` | 30 | `maxlength` attribute; 30 of 400 accepted |
+| `neighborhood` | `address.neighborhood` | 30 | `maxlength` attribute; 30 of 400 accepted |
+| `telefono` | `customer.phoneNumber` | 15 digits | digit mask; 15 of 400 accepted. Counted as digits, because the panel drops spaces, `+` and `-` |
+| `height`, `width`, `depth` | `box.height/width/depth` | 3 | digit mask; 3 of 400 accepted (both modalities) |
+| `weight` | `box.weight` | 5 | digit mask; 5 of 400 accepted |
+| `declaredValue` | `declaredValue` | 16 | digit mask; 16 of 400 accepted |
+
+No limit was observed (400 accepted) for `name`, `lastName` and `email`, so none
+is enforced. `zipCode` is not in the map: the panel mask held 4 digits, but the
+form also accepts 8-character CPA codes that a digit probe cannot test.
+
+Enforcement, one rule everywhere: `requestFromForm` (`src/ui/form.ts`) refuses
+an over-limit value with `«Calle»: máximo 100 caracteres (tiene 120)` and never
+truncates. It is shared, so the same check runs in (1) the dashboard composer
+(`maxLength` attribute, live counter near the limit, inline error for values
+set by the parser, and Encolar disabled with an explanation while any field is
+over), (2) `POST /api/shipments` (400 `invalid-form` with the field errors,
+before the queue entry and SQS), and (3) the worker's `prepareShipment`, which
+refuses before a browser opens; the handler now also marks the dashboard queue
+entry `refused` with the generic reason only (never the message, values or
+recipient; best-effort, like every queue write).
+
+Re-measure when the panel changes: `node --import tsx scripts/probe-field-limits.ts
+[bucket]` (needs AWS credentials; `MDL_SESSION_BUCKET` or the bucket argument,
+`MDL_STORE_ORIGIN` is read from the worker Lambda when unset). Compare the
+printed table with `FIELD_LIMITS`, update it and the date in its comment.
+Probe caveat: it types into a screen and clears it before the real fill; a
+second run once timed out at the domicilio quotation after the screen-1 scan,
+so a screen can be missed on a given run (the first run covered screens 3-4).

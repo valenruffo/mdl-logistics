@@ -904,6 +904,15 @@ async function handler(event: SQSEvent, options: WorkerRunOptions = {}): Promise
       prepared = prepareShipment(message);
     } catch (error) {
       console.error(`Refusing run ${message.runId}: ${messageOf(error)}`, JSON.stringify(detailsOf(error)));
+      // Best-effort read model: the operator sees the refusal instead of a run
+      // stuck on `enqueued`. The detail is the generic reason only, never the
+      // message, the form values or the recipient.
+      await markQueueStatus(
+        queue,
+        message.runId,
+        { status: QUEUE_STATUS.REFUSED, detail: shortQueueDetail(messageOf(error)) ?? 'invalid shipment form' },
+        logger,
+      );
       continue;
     }
 
