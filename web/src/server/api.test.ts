@@ -17,6 +17,8 @@ import type { RunOutcomeRecord } from "../../../src/cli/runRecord";
 import type { RunRecordDocument, RunStore } from "../../../src/cli/runStore";
 import { requestFromForm, type FormValues } from "../../../src/ui/form";
 import { authorized } from "../auth";
+import { warningMessageEs, WARNING_MESSAGES_ES } from "../components/analysis-messages";
+import { parseMessage } from "../../../src/core/parse-message";
 import { createApi, type AwsSender } from "./api";
 import { handleApiRequest, isAuthApiPath } from "./auth-guard";
 
@@ -967,4 +969,49 @@ test("Auth.js routes stay public while the guard fails closed on auth errors", a
     },
   );
   assert.equal(failedAuth.status, 401);
+});
+
+const WARNING_SAMPLE = [
+  "MDL - Datos de envío",
+  "",
+  "Destino",
+  "Provincia: Ciudad Autónoma de Buenos Aires (CABA)",
+  "Código postal: 1901",
+  "Ciudad: Villa Ejemplo",
+  "Calle: Calle Falsa",
+  "Número: 742",
+  "Barrio: Centro",
+  "",
+  "Datos del destinatario",
+  "Nombre completo: juan perez",
+].join("\n");
+
+test("every warning code the parser can emit has a Spanish message", () => {
+  const parsed = parseMessage(WARNING_SAMPLE);
+  assert.ok(parsed.ok);
+  assert.ok(parsed.warnings.length > 0);
+  for (const warning of parsed.warnings) {
+    assert.ok(warning.code in WARNING_MESSAGES_ES, warning.code);
+    assert.doesNotMatch(warningMessageEs(warning), /Hay un dato para revisar/);
+  }
+  for (const code of Object.keys(WARNING_MESSAGES_ES)) {
+    const text = warningMessageEs({ code, message: "x" });
+    assert.doesNotMatch(text, /Hay un dato para revisar/, code);
+  }
+});
+
+test("neighborhood differing from city is explained in Spanish", () => {
+  const parsed = parseMessage(WARNING_SAMPLE);
+  assert.ok(parsed.ok);
+  assert.equal(
+    warningMessageEs(parsed.warnings[0]!),
+    "El barrio («Centro») es distinto de la ciudad («Villa Ejemplo»). Se usó el barrio que escribió la clienta: revisá que los dos datos estén bien.",
+  );
+});
+
+test("an unknown warning code falls back to a generic Spanish sentence", () => {
+  assert.equal(
+    warningMessageEs({ code: "future-code", message: "Something odd" }),
+    "Hay un dato para revisar: Something odd",
+  );
 });

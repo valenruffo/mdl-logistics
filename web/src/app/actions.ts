@@ -3,6 +3,7 @@
 import { parseMessage } from "../../../src/core/parse-message";
 import { PROVINCE_OPTIONS } from "../../../src/core/provinces";
 import type { MessageModality, ParseWarning } from "../../../src/core/types";
+import { warningMessageEs } from "@/components/analysis-messages";
 import {
   formFieldsForBothModalities,
   type FormField,
@@ -28,7 +29,7 @@ export interface RejectedMessageView {
 export type MessageView = ParsedMessageView | RejectedMessageView;
 
 function warningView(warning: ParseWarning): { code: string; message: string } {
-  return { code: warning.code, message: warning.message };
+  return { code: warning.code, message: warningMessageEs(warning) };
 }
 
 /** Parses with the repository's own parser and returns the pure form model. */

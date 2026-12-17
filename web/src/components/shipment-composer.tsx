@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { AlertCircle, CheckCircle2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 
 import { parseShipmentMessage, type MessageView } from "@/app/actions";
 import { Badge } from "@/components/ui/badge";
@@ -20,6 +21,8 @@ import { fieldLimitUnit, limitedLength } from "../../../src/core/field-limits";
 import type { MessageModality } from "../../../src/core/types";
 import type { FormField } from "../../../src/ui/form";
 import type { EnqueueResponse } from "@/types";
+
+const MIN_MANUAL_ANALYSIS_MS = 500;
 
 type ValuesByModality = Record<MessageModality, Record<string, string>>;
 
@@ -75,6 +78,8 @@ export function ShipmentComposer({
   const [analysisPending, startAnalysis] = useTransition();
   const [enqueuePending, setEnqueuePending] = useState(false);
   const [validationMessage, setValidationMessage] = useState<string | null>(null);
+  const resultRef = useRef<HTMLDivElement | null>(null);
+  const scrollPending = useRef(false);
 
   const parsedView = view?.status === "parsed" ? view : null;
   const currentFields = useMemo(
@@ -105,10 +110,21 @@ export function ShipmentComposer({
   function analyze() {
     setValidationMessage(null);
     startAnalysis(async () => {
+      const startedAt = Date.now();
       const result = await parseShipmentMessage(message);
+      const remaining = MIN_MANUAL_ANALYSIS_MS - (Date.now() - startedAt);
+      if (remaining > 0) await new Promise((resolve) => window.setTimeout(resolve, remaining));
+      scrollPending.current = true;
       applyAnalysis(result, message);
     });
   }
+
+  // Scroll only after an explicit click, once the new result is rendered.
+  useEffect(() => {
+    if (!scrollPending.current) return;
+    scrollPending.current = false;
+    resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [view]);
 
   // Parse after a short pause so the preview is already there when the operator
   // reaches for Encolar. The explicit Analizar button remains for immediacy.
@@ -274,11 +290,46 @@ export function ShipmentComposer({
               </span>
             ) : null}
           </div>
+          <div aria-live="polite" className="text-sm" role="status">
+            {analysisPending ? (
+              <p>Analizando el mensaje…</p>
+            ) : message.trim() === "" ? null : view?.status === "rejected" ? (
+              <div className="flex flex-col gap-1 text-red-700">
+                <p className="flex items-center gap-2 font-medium">
+                  <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+                  No se pudo leer el mensaje
+                </p>
+                <ul className="list-disc pl-6">
+                  {view.missing.map((item) => (
+                    <li key={`missing-${item.field}-${item.label}`}>
+                      Falta la línea «{item.label}».
+                    </li>
+                  ))}
+                  {view.invalid.map((item) => (
+                    <li key={`invalid-${item.field}-${item.label}`}>
+                      «{item.label}» no es válido: {item.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : messageIsParsed && parsedView !== null ? (
+              <p className="flex items-start gap-2 text-green-700">
+                <CheckCircle2 className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>
+                  Mensaje analizado: se leyeron los datos. Revisalos abajo y, si está todo
+                  bien, tocá Encolar.
+                  {parsedView.warnings.length > 0
+                    ? ` Hay ${parsedView.warnings.length} ${parsedView.warnings.length === 1 ? "aviso" : "avisos"} para revisar.`
+                    : ""}
+                </span>
+              </p>
+            ) : null}
+          </div>
         </CardContent>
       </Card>
 
       {view?.status === "rejected" ? (
-        <Card>
+        <Card ref={resultRef} className="scroll-mt-4">
           <CardHeader>
             <CardTitle>El mensaje no se puede usar</CardTitle>
           </CardHeader>
@@ -320,16 +371,19 @@ export function ShipmentComposer({
       ) : null}
 
       {parsedView !== null ? (
-        <Card>
+        <Card ref={resultRef} className="scroll-mt-4">
           <CardHeader>
             <CardTitle>Datos a encolar</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-5">
             {parsedView.warnings.length > 0 ? (
               <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-                {parsedView.warnings.map((warning) => (
-                  <p key={warning.code}>{warning.message}</p>
-                ))}
+                <p className="mb-1 font-semibold">Revisá antes de encolar</p>
+                <ul className="list-disc pl-5">
+                  {parsedView.warnings.map((warning, index) => (
+                    <li key={`${warning.code}-${index}`}>{warning.message}</li>
+                  ))}
+                </ul>
               </div>
             ) : null}
 
