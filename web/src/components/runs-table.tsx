@@ -30,9 +30,28 @@ function durationLabel(durationMs: number | null): string {
   return `${(durationMs / 1000).toFixed(1)} s`;
 }
 
+// The run records store UTC ISO timestamps. The operators are in Argentina, so
+// show Buenos Aires time (UTC-3, no daylight saving) regardless of the device
+// or server timezone; a fixed zone also renders identically on server and client.
+const BUENOS_AIRES_DATE_TIME = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "America/Argentina/Buenos_Aires",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
 function dateLabel(recordedAt: string | null): string {
   if (recordedAt === null) return "—";
-  return recordedAt.replace("T", " ").slice(0, 19);
+  // A stamp without a zone designator is UTC in our records; without this it
+  // would be read in the local zone of whoever renders it.
+  const hasZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(recordedAt);
+  const date = new Date(hasZone ? recordedAt : `${recordedAt}Z`);
+  if (Number.isNaN(date.getTime())) return recordedAt.replace("T", " ").slice(0, 19);
+  return BUENOS_AIRES_DATE_TIME.format(date);
 }
 
 export function RunsTable({
